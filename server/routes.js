@@ -1322,6 +1322,37 @@ router.get('/chatbot', async (req, res) => {
 });
 
 
+// Helper: Decode common HTML entities from scraped snippets
+function decodeHtmlEntities(str) {
+  if (!str) return '';
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(parseInt(code, 10)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Helper: Extract core subject/topic from natural-language or UI-prefixed questions
+function extractSearchSubject(query) {
+  let q = (query || '').trim();
+  // Strip UI subject prompt prefixes e.g. "Explain this O-Level Biology topic for Uganda UCE: "
+  q = q.replace(/^explain this[^:]*:\s*/i, '');
+  // Strip common conversational / question wrappers
+  q = q
+    .replace(/^(please\s+|can you\s+|could you\s+)/i, '')
+    .replace(/^(what (?:is|are|was|were)(?: the)?|define|explain(?: the)?|describe(?: the)?|tell me about|how (?:does|do|did|is|are|can i|to)|why (?:does|do|did|is|are)|who (?:is|was|are|were)|where (?:is|are|was)|when (?:did|was|were))\s+/i, '')
+    .replace(/\b(in uganda|for uganda|uneb|ncdc|o-level|a-level|ple|uce|uace|step by step|with examples?)\b/gi, '')
+    .replace(/[?!.]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return q || (query || '').trim();
+}
+
 // Helper to perform web searches using DuckDuckGo HTML interface
 async function searchWeb(query) {
   try {
@@ -1332,28 +1363,24 @@ async function searchWeb(query) {
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.5'
       },
-      timeout: 8000
+      timeout: 6000
     });
 
     const results = [];
-
-    // Extract snippet text blocks
-    const snippetMatches = [...html.matchAll(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g)];
-    // Extract title text blocks
+    const snippetMatches = [...html.matchAll(/class="result__snippet"[^>]*>([\s\S]*?)<\/(?:a|div)>/g)];
     const titleMatches = [...html.matchAll(/class="result__a"[^>]*>([\s\S]*?)<\/a>/g)];
-    // Extract URLs from DuckDuckGo redirect params
     const urlMatches = [...html.matchAll(/uddg=([^&"]+)/g)];
 
     const maxResults = Math.min(5, snippetMatches.length, titleMatches.length);
     for (let i = 0; i < maxResults; i++) {
-      const title = titleMatches[i][1].replace(/<[^>]+>/g, '').trim();
-      const snippet = snippetMatches[i][1].replace(/<[^>]+>/g, '').trim();
-      let url = '';
+      const title = decodeHtmlEntities(titleMatches[i][1].replace(/<[^>]+>/g, ''));
+      const snippet = decodeHtmlEntities(snippetMatches[i][1].replace(/<[^>]+>/g, ''));
+      let resultUrl = '';
       if (urlMatches[i]) {
-        try { url = decodeURIComponent(urlMatches[i][1]); } catch { url = ''; }
+        try { resultUrl = decodeURIComponent(urlMatches[i][1]); } catch { resultUrl = ''; }
       }
       if (title && snippet) {
-        results.push({ title, url, snippet });
+        results.push({ title, url: resultUrl, snippet });
       }
     }
 
@@ -1364,8 +1391,6 @@ async function searchWeb(query) {
     return [];
   }
 }
-
-
 
 // Optional / Flexible Auth middleware for AI assistant (allows both authenticated users and guests)
 function optionalAuth(req, res, next) {
@@ -1383,782 +1408,1121 @@ function optionalAuth(req, res, next) {
   next();
 }
 
-// Helper: Solve Math & Geometry expressions
+// Helper: Safe recursive-descent arithmetic evaluator (no eval)
+function safeEvaluateArithmetic(rawExpr) {
+  const expr = rawExpr
+    .replace(/×/g, '*')
+    .replace(/÷/g, '/')
+    .replace(/−/g, '-')
+    .replace(/\^/g, '^')
+    .replace(/\s+/g, '');
+
+  if (!expr || !/^[\d.+\-*/^()%a-z]+$/i.test(expr)) return null;
+  // Require at least one math operator or sqrt so plain years/numbers aren't treated as calculations
+  if (!/[+\-*/^%]|sqrt\(/i.test(expr)) return null;
+
+  let pos = 0;
+  const peek = () => expr[pos];
+  const consume = () => expr[pos++];
+
+  function parseExpression() {
+    let val = parseTerm();
+    while (peek() === '+' || peek() === '-') {
+      const op = consume();
+      const right = parseTerm();
+      val = op === '+' ? val + right : val - right;
+    }
+    return val;
+  }
+
+  function parseTerm() {
+    let val = parsePower();
+    while (peek() === '*' || peek() === '/' || peek() === '%') {
+      const op = consume();
+      const right = parsePower();
+      if (op === '*') val *= right;
+      else if (op === '/') {
+        if (right === 0) throw new Error('Division by zero');
+        val /= right;
+      } else {
+        if (right === 0) throw new Error('Division by zero');
+        val %= right;
+      }
+    }
+    return val;
+  }
+
+  function parsePower() {
+    let base = parseUnary();
+    if (peek() === '^') {
+      consume();
+      const exp = parsePower();
+      base = Math.pow(base, exp);
+    }
+    return base;
+  }
+
+  function parseUnary() {
+    if (peek() === '+') { consume(); return parseUnary(); }
+    if (peek() === '-') { consume(); return -parseUnary(); }
+    return parsePrimary();
+  }
+
+  function parsePrimary() {
+    if (expr.slice(pos, pos + 5).toLowerCase() === 'sqrt(') {
+      pos += 5;
+      const inner = parseExpression();
+      if (consume() !== ')') throw new Error('Missing )');
+      if (inner < 0) throw new Error('Square root of negative');
+      return Math.sqrt(inner);
+    }
+    if (peek() === '(') {
+      consume();
+      const val = parseExpression();
+      if (consume() !== ')') throw new Error('Missing )');
+      return val;
+    }
+    const start = pos;
+    while (pos < expr.length && /[\d.]/.test(expr[pos])) pos++;
+    if (start === pos) throw new Error('Unexpected token');
+    const num = parseFloat(expr.slice(start, pos));
+    if (isNaN(num)) throw new Error('Invalid number');
+    return num;
+  }
+
+  try {
+    const result = parseExpression();
+    if (pos !== expr.length || !isFinite(result)) return null;
+    return Math.round(result * 100000) / 100000;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Helper: Solve Math & Geometry expressions accurately
 function solveMathQuery(query) {
-  const q = query.trim().toLowerCase();
-  
-  // 1. Linear Equation: ax + b = c or ax - b = c
-  const linMatch = q.match(/(?:solve\s+)?([+-]?\s*\d*)\s*x\s*([+-]\s*\d+)?\s*=\s*([+-]?\s*\d+)/i);
-  if (linMatch) {
-    let aStr = (linMatch[1] || '1').replace(/\s+/g, '');
+  const q = query.trim();
+  const ql = q.toLowerCase();
+
+  // 1. Quadratic Equation: ax^2 + bx + c = 0 (or ax² + bx + c = 0)
+  const quadMatch = ql.match(/([+-]?\s*\d*)\s*x\s*(?:\^2|²)\s*([+-]\s*\d*\s*x)?\s*([+-]\s*\d+)?\s*=\s*([+-]?\s*\d+)/i);
+  if (quadMatch) {
+    let aStr = (quadMatch[1] || '1').replace(/\s+/g, '');
     if (aStr === '' || aStr === '+') aStr = '1';
     if (aStr === '-') aStr = '-1';
     const a = parseFloat(aStr);
-    const b = parseFloat((linMatch[2] || '0').replace(/\s+/g, ''));
-    const c = parseFloat((linMatch[3] || '0').replace(/\s+/g, ''));
-    
+
+    let b = 0;
+    if (quadMatch[2]) {
+      let bStr = quadMatch[2].replace(/x|\s+/gi, '');
+      if (bStr === '' || bStr === '+') bStr = '1';
+      if (bStr === '-') bStr = '-1';
+      b = parseFloat(bStr);
+    }
+    const cLeft = quadMatch[3] ? parseFloat(quadMatch[3].replace(/\s+/g, '')) : 0;
+    const rhs = parseFloat((quadMatch[4] || '0').replace(/\s+/g, ''));
+    const c = cLeft - rhs;
+
     if (!isNaN(a) && !isNaN(b) && !isNaN(c) && a !== 0) {
-      const rhs = c - b;
-      const xVal = Math.round((rhs / a) * 1000) / 1000;
-      const eqDisplay = `${a !== 1 ? (a === -1 ? '-' : a) : ''}x ${b >= 0 ? '+ ' + b : '- ' + Math.abs(b)} = ${c}`;
-      
-      const answer = `### 📐 Mathematics Step-by-Step Solution\n\n` +
-        `**Linear Equation:** $${eqDisplay}$\n\n` +
-        `**Step 1:** Subtract ${b} from both sides:\n` +
-        `$$${a !== 1 ? a : ''}x = ${c} ${b >= 0 ? '- ' + b : '+ ' + Math.abs(b)} \\implies ${a !== 1 ? a : ''}x = ${rhs}$$\n\n` +
-        `**Step 2:** Divide both sides by ${a}:\n` +
-        `$$x = \\frac{${rhs}}{${a}} \\implies x = ${xVal}$$\n\n` +
-        `---\n\n` +
-        `**Final Solution:** **\`x = ${xVal}\`**`;
-      return { equation: eqDisplay, answer };
+      const disc = b * b - 4 * a * c;
+      const fmt = n => Math.round(n * 10000) / 10000;
+      let rootsText;
+      if (disc > 0) {
+        const x1 = fmt((-b + Math.sqrt(disc)) / (2 * a));
+        const x2 = fmt((-b - Math.sqrt(disc)) / (2 * a));
+        rootsText = `Since Δ > 0, there are **two distinct real roots**:\n\n- **x₁ = \`${x1}\`**\n- **x₂ = \`${x2}\`**`;
+      } else if (disc === 0) {
+        const x0 = fmt(-b / (2 * a));
+        rootsText = `Since Δ = 0, there is **one repeated real root**:\n\n- **x = \`${x0}\`**`;
+      } else {
+        const realPart = fmt(-b / (2 * a));
+        const imagPart = fmt(Math.sqrt(-disc) / (2 * a));
+        rootsText = `Since Δ < 0, there are **no real roots** (complex roots: \`${realPart} ± ${imagPart}i\`).`;
+      }
+      const answer = `## 📐 Quadratic Equation Solution\n\n` +
+        `**Standard Form:** \`${a}x² ${b >= 0 ? '+ ' + b : '- ' + Math.abs(b)}x ${c >= 0 ? '+ ' + c : '- ' + Math.abs(c)} = 0\`\n\n` +
+        `**Coefficients:** a = ${a}, b = ${b}, c = ${c}\n\n` +
+        `**Step 1 — Discriminant (Δ = b² − 4ac):**\n` +
+        `Δ = (${b})² − 4(${a})(${c}) = ${b * b} − ${4 * a * c} = **${disc}**\n\n` +
+        `**Step 2 — Quadratic Formula:** \`x = (-b ± √Δ) / 2a\`\n\n` +
+        `${rootsText}`;
+      return { equation: `${a}x² + ${b}x + ${c} = 0`, answer };
     }
   }
 
-  // 2. Percentage calculation: X% of Y
-  const pctMatch = q.match(/(\d+(?:\.\d+)?)\s*%\s*(?:of)?\s*(\d+(?:\.\d+)?)/i);
+  // 2. Linear Equation: ax + b = c (avoid matching x^2)
+  if (!/x\s*(?:\^|²)/i.test(ql)) {
+    const linMatch = ql.match(/(?:solve\s+)?([+-]?\s*\d*)\s*x\s*([+-]\s*\d+)?\s*=\s*([+-]?\s*\d+)/i);
+    if (linMatch) {
+      let aStr = (linMatch[1] || '1').replace(/\s+/g, '');
+      if (aStr === '' || aStr === '+') aStr = '1';
+      if (aStr === '-') aStr = '-1';
+      const a = parseFloat(aStr);
+      const b = parseFloat((linMatch[2] || '0').replace(/\s+/g, ''));
+      const c = parseFloat((linMatch[3] || '0').replace(/\s+/g, ''));
+
+      if (!isNaN(a) && !isNaN(b) && !isNaN(c) && a !== 0) {
+        const rhs = c - b;
+        const xVal = Math.round((rhs / a) * 10000) / 10000;
+        const eqDisplay = `${a !== 1 ? (a === -1 ? '-' : a) : ''}x ${b >= 0 ? '+ ' + b : '- ' + Math.abs(b)} = ${c}`;
+
+        const answer = `## 📐 Linear Equation Step-by-Step Solution\n\n` +
+          `**Equation:** \`${eqDisplay}\`\n\n` +
+          `**Step 1:** Move the constant term to the right side:\n` +
+          `\`${a !== 1 ? a : ''}x = ${c} ${b >= 0 ? '- ' + b : '+ ' + Math.abs(b)} = ${rhs}\`\n\n` +
+          `**Step 2:** Divide both sides by ${a}:\n` +
+          `\`x = ${rhs} ÷ ${a} = ${xVal}\`\n\n` +
+          `**Final Answer:** **\`x = ${xVal}\`**`;
+        return { equation: eqDisplay, answer };
+      }
+    }
+  }
+
+  // 3. Percentage calculation: X% of Y
+  const pctMatch = ql.match(/(\d+(?:\.\d+)?)\s*%\s*(?:of)\s*(\d+(?:\.\d+)?)/i);
   if (pctMatch) {
     const pct = parseFloat(pctMatch[1]);
     const num = parseFloat(pctMatch[2]);
-    const result = Math.round(((pct / 100) * num) * 1000) / 1000;
-    const answer = `### 📐 Percentage Calculation\n\n` +
-      `**Problem:** Calculate **${pct}% of ${num}**\n\n` +
-      `**Formula:** $$\\text{Value} = \\frac{\\text{Percentage}}{100} \\times \\text{Total}$$\n\n` +
-      `**Calculation:** $$\\frac{${pct}}{100} \\times ${num} = ${result}$$\n\n` +
-      `---\n\n` +
-      `**Final Result:** **\`${result}\`**`;
+    const result = Math.round(((pct / 100) * num) * 10000) / 10000;
+    const answer = `## 📐 Percentage Calculation\n\n` +
+      `**Problem:** Find **${pct}% of ${num}**\n\n` +
+      `**Formula:** \`Value = (Percentage ÷ 100) × Total\`\n\n` +
+      `**Working:** \`(${pct} ÷ 100) × ${num} = ${result}\`\n\n` +
+      `**Final Answer:** **\`${result}\`**`;
     return { equation: `${pct}% of ${num}`, answer };
   }
 
-  // 3. Circle Geometry: Area or Circumference with radius / diameter
-  const circleMatch = q.match(/(?:area|circumference|perimeter)\s+(?:of\s+)?(?:a\s+)?circle.*?(?:radius|r|diameter|d)\s*(?:=|\s)?\s*(\d+(?:\.\d+)?)/i);
+  // 4. Circle Geometry: Area or Circumference with radius / diameter
+  const circleMatch = ql.match(/(?:area|circumference|perimeter)\s+(?:of\s+)?(?:a\s+)?circle.*?(?:radius|r|diameter|d)\s*(?:=|of|is|\s)\s*(\d+(?:\.\d+)?)/i);
   if (circleMatch) {
-    let val = parseFloat(circleMatch[1]);
-    let r = val;
-    let isDiameter = q.includes('diameter') || q.includes('d =');
-    if (isDiameter) r = val / 2;
+    const val = parseFloat(circleMatch[1]);
+    const isDiameter = ql.includes('diameter') || /\bd\s*=/.test(ql);
+    const r = isDiameter ? val / 2 : val;
 
     const area = Math.round((Math.PI * r * r) * 100) / 100;
     const circ = Math.round((2 * Math.PI * r) * 100) / 100;
 
-    const answer = `### ⭕ Circle Geometry Solution\n\n` +
-      `**Given:** Radius $r = ${r}$ units ${isDiameter ? `(from diameter $d = ${val}$)` : ''}\n\n` +
-      `**1. Area Formula:** $$A = \\pi r^2 = 3.14159 \\times ${r}^2 = ${area}\\text{ sq units}$$\n\n` +
-      `**2. Circumference Formula:** $$C = 2\\pi r = 2 \\times 3.14159 \\times ${r} = ${circ}\\text{ units}$$\n\n` +
-      `---\n\n` +
-      `**Final Answers:**\n` +
-      `* **Area:** **\`${area}\`** sq units\n` +
-      `* **Circumference:** **\`${circ}\`** units`;
+    const answer = `## ⭕ Circle Geometry Solution\n\n` +
+      `**Given:** Radius \`r = ${r}\` units ${isDiameter ? `(from diameter d = ${val})` : ''}\n\n` +
+      `1. **Area:** \`A = πr² = 3.14159 × ${r}² = ${area} sq units\`\n` +
+      `2. **Circumference:** \`C = 2πr = 2 × 3.14159 × ${r} = ${circ} units\`\n\n` +
+      `**Final Answers:** Area = **\`${area}\` sq units**, Circumference = **\`${circ}\` units**`;
     return { equation: `Circle radius ${r}`, answer };
+  }
+
+  // 5. Statistics on explicit list of numbers: mean/median/mode/range of 2, 4, 6...
+  const statsListMatch = ql.match(/\b(mean|average|median|mode|range)\b.*?:\s*([\d.,\s-]+)|\b(mean|average|median|mode|range)\s+of\s+([\d.,\s-]+)/i);
+  if (statsListMatch) {
+    const rawNums = (statsListMatch[2] || statsListMatch[4] || '')
+      .split(/[\s,]+/)
+      .map(Number)
+      .filter(n => !isNaN(n));
+    if (rawNums.length >= 2) {
+      const sorted = [...rawNums].sort((a, b) => a - b);
+      const sum = rawNums.reduce((s, n) => s + n, 0);
+      const mean = Math.round((sum / rawNums.length) * 10000) / 10000;
+      const mid = Math.floor(sorted.length / 2);
+      const median = sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+      const range = sorted[sorted.length - 1] - sorted[0];
+
+      const freq = {};
+      rawNums.forEach(n => { freq[n] = (freq[n] || 0) + 1; });
+      const maxF = Math.max(...Object.values(freq));
+      const modes = maxF > 1 ? Object.keys(freq).filter(k => freq[k] === maxF).join(', ') : 'No mode (all values appear once)';
+
+      const answer = `## 📊 Statistics Calculation\n\n` +
+        `**Data (sorted):** \`${sorted.join(', ')}\` (n = ${rawNums.length})\n\n` +
+        `- **Mean (Average):** \`${sum} ÷ ${rawNums.length} = ${mean}\`\n` +
+        `- **Median (Middle value):** \`${median}\`\n` +
+        `- **Mode (Most frequent):** \`${modes}\`\n` +
+        `- **Range (Max − Min):** \`${sorted[sorted.length - 1]} − ${sorted[0]} = ${range}\``;
+      return { equation: `Stats (${rawNums.join(', ')})`, answer };
+    }
+  }
+
+  // 6. Direct arithmetic expression e.g. "what is 25 * 4 + 10", "calculate (12+8)/4", "sqrt(144)"
+  const strippedMath = q
+    .replace(/^(?:what\s+is|calculate|compute|evaluate|solve|find|=)\s+/i, '')
+    .replace(/[?=]+$/g, '')
+    .trim();
+  if (/^[\d\s.+\-*/^()%×÷−sqrt]+$/i.test(strippedMath)) {
+    const val = safeEvaluateArithmetic(strippedMath);
+    if (val !== null) {
+      const answer = `## 🧮 Calculation Result\n\n` +
+        `**Expression:** \`${strippedMath}\`\n\n` +
+        `**Result:** **\`${val}\`**`;
+      return { equation: strippedMath, answer };
+    }
   }
 
   return null;
 }
 
-// Helper: Fetch Wikipedia summary
+// Helper: Fetch Wikipedia summary using the core topic/subject
 async function fetchWikipediaKnowledge(query) {
   try {
+    const cleanTopic = extractSearchSubject(query);
     const headers = { 'User-Agent': 'AlindaDigitalLearners/1.0 (contact@alindaschool.ug)' };
-    const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json`;
-    const res = await axios.get(searchUrl, { headers, timeout: 6000 });
+    const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanTopic)}&srlimit=3&format=json`;
+    const res = await axios.get(searchUrl, { headers, timeout: 5500 });
     const hits = res.data?.query?.search || [];
     if (hits.length === 0) return null;
 
     const topHit = hits[0];
-    const summaryUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topHit.title)}`;
-    const sumRes = await axios.get(summaryUrl, { headers, timeout: 6000 });
+    const summaryUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topHit.title.replace(/ /g, '_'))}`;
+    const sumRes = await axios.get(summaryUrl, { headers, timeout: 5500 });
+    const extract = (sumRes.data?.extract || topHit.snippet.replace(/<[^>]+>/g, '') || '').trim();
+    if (!extract) return null;
 
     return {
       title: sumRes.data?.title || topHit.title,
-      extract: sumRes.data?.extract || topHit.snippet.replace(/<[^>]+>/g, ''),
-      url: sumRes.data?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${encodeURIComponent(topHit.title)}`
+      extract,
+      url: sumRes.data?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${encodeURIComponent(topHit.title.replace(/ /g, '_'))}`
     };
   } catch (err) {
     return null;
   }
 }
 
-// Helper: Synthesize Wikipedia + Web results into a curriculum-aligned academic response
-function formatSynthesizedAnswer(query, wikiData, webData, userLevel) {
-  // First check if the built-in engine has a detailed answer for this topic
-  const builtIn = builtInAcademicEngine(query, userLevel);
-  const isGenericBuiltIn = builtIn.includes('How to Study This Topic'); // default response
-  
-  let output = '';
-
-  // If the built-in engine has a subject-specific answer, lead with it
-  if (!isGenericBuiltIn) {
-    output += builtIn + '\n\n---\n\n';
-  }
-
-  if (wikiData) {
-    output += `### 📖 Additional Reference: ${wikiData.title}\n\n`;
-    output += `${wikiData.extract}\n\n`;
-  }
-
-  output += `---\n\n### 🎓 Uganda Curriculum Alignment (${userLevel || 'Primary / Secondary'})\n`;
-  output += `* **NCDC Learning Objectives**: This topic corresponds to study modules under the **National Curriculum Development Centre (NCDC)** guidelines.\n`;
-  output += `* **Revision Tips**: When answering continuous assessments or UNEB national examinations (PLE / UCE / UACE), present clear definitions, key characteristics, and structured bullet points.\n`;
-
-  if (webData && webData.length > 0) {
-    output += `\n---\n\n### 🌐 Web & Academic References\n`;
-    webData.slice(0, 3).forEach(r => {
-      if (r.title && r.snippet) {
-        output += `* **[${r.title}](${r.url || '#'})**\n  _${r.snippet}_\n\n`;
-      }
-    });
-  } else if (wikiData && wikiData.url) {
-    output += `\n---\n\n### 🌐 Reference Link\n* **[Read full article on ${wikiData.title}](${wikiData.url})**\n`;
-  }
-
-  // If we only had the generic response and nothing from Wikipedia, use built-in engine as-is
-  if (isGenericBuiltIn && !wikiData) {
-    return builtIn;
-  }
-
-  return output;
+// Helper: Check whether Wikipedia result is relevant to the user's query
+function isRelevantReference(query, title, text) {
+  const stopWords = new Set(['what', 'which', 'where', 'when', 'who', 'why', 'how', 'does', 'did', 'the', 'and', 'for', 'with', 'from', 'into', 'this', 'that', 'explain', 'define', 'describe', 'tell', 'about', 'uganda', 'ncdc', 'uneb', 'olevel', 'alevel', 'level', 'topic', 'study', 'mean']);
+  const tokens = extractSearchSubject(query)
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(w => w.length >= 3 && !stopWords.has(w));
+  if (tokens.length === 0) return true;
+  const haystack = `${title || ''} ${text || ''}`.toLowerCase();
+  return tokens.some(t => haystack.includes(t));
 }
 
+// Helper: Synthesize Built-in + Wikipedia + Web results into a precise answer
+function formatSynthesizedAnswer(query, builtInResult, wikiData, webData, resolvedKey, userLevel) {
+  const levelLabel = resolvedKey === 'primary' ? 'Primary (PLE)'
+    : resolvedKey === 'alevel' ? 'A-Level (UACE)'
+    : 'O-Level (UCE)';
+  const examName = resolvedKey === 'primary' ? 'PLE' : resolvedKey === 'alevel' ? 'UACE' : 'UCE';
+
+  const relevantWiki = wikiData && isRelevantReference(query, wikiData.title, wikiData.extract) ? wikiData : null;
+  const relevantWeb = (webData || []).filter(r => r.title && r.snippet && isRelevantReference(query, r.title, r.snippet));
+
+  // If the built-in engine has an exact curriculum match, lead with it and enrich with Wikipedia/Web if helpful
+  if (builtInResult && builtInResult.matched) {
+    let output = builtInResult.answer;
+    if (relevantWiki && !builtInResult.isConversational) {
+      output += `\n\n### 📖 Additional Reference: ${relevantWiki.title}\n\n${relevantWiki.extract}`;
+    }
+    return output;
+  }
+
+  // Otherwise, lead directly with Wikipedia + Web search answers tailored to the exact question!
+  if (relevantWiki || relevantWeb.length > 0) {
+    let output = '';
+    if (relevantWiki) {
+      output += `## 📚 ${relevantWiki.title}\n\n${relevantWiki.extract}\n\n`;
+    } else {
+      output += `## 📚 Research Answer: ${extractSearchSubject(query)}\n\n`;
+    }
+
+    if (relevantWeb.length > 0) {
+      output += `### 🔍 Key Details\n`;
+      relevantWeb.slice(0, 4).forEach(r => {
+        output += `- **${r.title}:** ${r.snippet}\n`;
+      });
+      output += '\n';
+    }
+
+    output += `### 💡 ${examName} Study Guidance (${userLevel || levelLabel})\n`;
+    output += `- Focus on the **definition**, **key mechanisms/causes**, and **real-world examples** when revising for **UNEB ${examName}**.\n`;
+    return output.trim();
+  }
+
+  // Last resort: generic study guidance if no online or built-in match was found
+  return builtInResult.answer;
+}
 
 // ══════════════════════════════════════════════════════════════════════════════
 // COMPREHENSIVE BUILT-IN ACADEMIC KNOWLEDGE ENGINE
-// Covers Biology, Chemistry, Physics, Math, History, Geography, ICT, English,
-// Economics, Entrepreneurship — aligned to Uganda NCDC/UNEB curriculum
+// Uses strict word-boundary matching to avoid false positives
 // ══════════════════════════════════════════════════════════════════════════════
-function builtInAcademicEngine(query, userLevel) {
-  const q = query.toLowerCase().trim();
+function builtInAcademicEngine(query, resolvedKey, userLevel) {
+  const raw = (query || '').trim();
+  const q = raw.toLowerCase();
+  const core = extractSearchSubject(raw).toLowerCase();
 
-  // Determine exam level label
   const lvl = (userLevel || '').toUpperCase();
-  const isALevel = ['S5','S6','A-LEVEL'].some(k => lvl.includes(k));
-  const isPrimary = lvl.startsWith('P') || lvl === 'PRIMARY';
+  const isALevel = resolvedKey === 'alevel' || ['S5', 'S6', 'A-LEVEL'].some(k => lvl.includes(k));
+  const isPrimary = resolvedKey === 'primary' || lvl.startsWith('P') || lvl === 'PRIMARY';
   const levelNote = isPrimary ? '*(Primary Curriculum — PLE)*'
     : isALevel ? '*(A-Level — UACE)*'
     : '*(O-Level — UCE / NLSC)*';
+  const levelTag = userLevel || (isPrimary ? 'Primary (PLE)' : isALevel ? 'A-Level (UACE)' : 'O-Level (UCE)');
 
-  // ── BIOLOGY ────────────────────────────────────────────────────────────────
-  if (q.match(/photosynthes|chlorophyll|light reaction|calvin cycle|dark reaction/)) {
-    return `## 🌿 Photosynthesis ${levelNote}
-
-**Definition:** Photosynthesis is the process by which green plants use sunlight energy, water, and carbon dioxide to manufacture glucose and release oxygen.
-
-**Overall Equation:**
-$$6CO_2 + 6H_2O \\xrightarrow{\\text{Sunlight + Chlorophyll}} C_6H_{12}O_6 + 6O_2$$
-
-### Stage 1 — Light-Dependent Reactions (Grana of Chloroplast)
-- Light energy splits water molecules (**Photolysis**): $2H_2O \\rightarrow 4H^+ + 4e^- + O_2$
-- ATP and NADPH are produced
-- Oxygen is released as a by-product
-
-### Stage 2 — Light-Independent Reactions / Calvin Cycle (Stroma)
-- CO₂ is fixed using ATP and NADPH
-- Glucose ($C_6H_{12}O_6$) is synthesised
-- RuBP (5C) is regenerated
-
-### Factors Affecting Photosynthesis
-| Factor | Effect |
-|--------|--------|
-| Light intensity | Increases rate (up to a limit) |
-| CO₂ concentration | Increases rate (up to a limit) |
-| Temperature | Optimum ~25–35°C; enzyme denaturation above 40°C |
-| Water availability | Stomata close in drought, reducing CO₂ uptake |
-
-> 💡 **Exam Tip (${userLevel}):** In UNEB exams, always give the word equation AND the chemical equation. Label your chloroplast diagram clearly.`;
+  // ── CONVERSATIONAL / GREETINGS ─────────────────────────────────────────────
+  if (/^(hi|hello|hey|greetings|good\s+(morning|afternoon|evening)|how\s+are\s+you|who\s+are\s+you|what\s+can\s+you\s+do|help)[!?.]*$/i.test(q)) {
+    return {
+      matched: true,
+      isConversational: true,
+      topic: 'Greeting',
+      answer: `Hello! I'm **AutoAssistant AI**, your Uganda NCDC & UNEB academic assistant for **${levelTag}**.\n\nAsk me any specific question — for example:\n- *"Explain photosynthesis with the equation"*\n- *"Solve 2x + 5 = 17"*\n- *"What are the causes of the First World War?"*\n- *"Explain ionic and covalent bonding"*`
+    };
+  }
+  if (/^(thanks|thank\s+you|webale|ok|okay|got\s+it)[!?.]*$/i.test(q)) {
+    return {
+      matched: true,
+      isConversational: true,
+      topic: 'Acknowledgement',
+      answer: `You're welcome! Let me know if you have another question or want a worked example for **${levelTag}**.`
+    };
   }
 
-  if (q.match(/cell divis|mitosis|meiosis|chromosome|dna|genetics|heredit|mendel/)) {
-    return `## 🔬 Cell Division & Genetics ${levelNote}
+  // ── MATHEMATICS: SIMULTANEOUS EQUATIONS ────────────────────────────────────
+  if (/\b(simultaneous\s+equations?|substitution\s+method|elimination\s+method)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Simultaneous Equations',
+      answer: `## 📐 Simultaneous Linear Equations ${levelNote}
 
-### Mitosis (For Growth & Repair)
-Produces **2 identical diploid daughter cells** (same chromosome number as parent).
+Simultaneous equations are two or more equations with the same unknowns (usually $x$ and $y$) that must be satisfied at the same time.
 
-**Stages:** Prophase → Metaphase → Anaphase → Telophase → Cytokinesis
+### Method 1: Substitution Method
+1. Rearrange one equation to make one variable the subject (e.g. $y = \\dots$).
+2. Substitute that expression into the second equation.
+3. Solve for the remaining variable, then substitute back to find the other.
 
-### Meiosis (For Sexual Reproduction)
-Produces **4 genetically different haploid daughter cells** (half the chromosome number).
+**Worked Example:** Solve:
+- Equation (1): \`2x + y = 7\`
+- Equation (2): \`3x - 2y = 7\`
 
-**Key Events:**
-- Crossing over (prophase I) — genetic variation
-- Independent assortment — random chromosome alignment
-- Two divisions: Meiosis I (separation of homologous pairs) & Meiosis II (separation of chromatids)
+**Steps:**
+1. From (1), make \`y\` the subject: \`y = 7 - 2x\`
+2. Substitute into (2): \`3x - 2(7 - 2x) = 7\`
+3. Expand: \`3x - 14 + 4x = 7\` → \`7x = 21\` → **\`x = 3\`**
+4. Substitute back: \`y = 7 - 2(3) = 1\` → **\`y = 1\`**
 
-### Mendelian Genetics
-- **Dominant allele**: expressed even if only one copy present (e.g. T)
-- **Recessive allele**: expressed only if two copies present (e.g. t)
-- **Genotype**: genetic makeup (e.g. Tt, TT, tt)
-- **Phenotype**: observed characteristic (e.g. Tall, Short)
+### Method 2: Elimination Method
+Multiply one or both equations so the coefficients of either \`x\` or \`y\` have the same magnitude, then add or subtract the equations to eliminate that variable.
 
-**Monohybrid Cross Example:** Tt × Tt
-$$\\text{Offspring: } \\frac{1}{4}TT : \\frac{2}{4}Tt : \\frac{1}{4}tt \\quad \\Rightarrow 3 \\text{ Tall} : 1 \\text{ Short}$$
-
-> 💡 **Exam Tip:** Draw a Punnett square for every genetics question. Show parental gametes clearly.`;
+> 💡 **Exam Tip (${levelTag}):** Always substitute both values back into **both** original equations to verify your solution.`
+    };
   }
 
-  if (q.match(/circulat|heart|blood vessel|artery|vein|capillary|cardiac|pulse|hemoglobin/)) {
-    return `## ❤️ The Human Circulatory System ${levelNote}
+  // ── MATHEMATICS: FRACTIONS ─────────────────────────────────────────────────
+  if (/\b(fractions?|numerator|denominator|improper\s+fractions?|mixed\s+numbers?)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Fractions',
+      answer: `## ➗ Fractions: Adding & Subtracting ${levelNote}
 
-**Function:** Transports oxygen, nutrients, hormones, and antibodies; removes CO₂ and metabolic wastes.
+A fraction \`a/b\` has a **numerator** (top number, \`a\`) and a **denominator** (bottom number, \`b\`).
 
-### Components
-1. **The Heart** — 4-chambered muscular pump
-   - Right Atrium → Right Ventricle → Lungs (Pulmonary circuit)
-   - Left Atrium → Left Ventricle → Body (Systemic circuit)
+### 1. Fractions with the Same Denominator
+Keep the denominator and add or subtract the numerators:
+- \`2/7 + 3/7 = 5/7\`
+- \`5/8 - 2/8 = 3/8\`
 
-2. **Blood Vessels**
-| Vessel | Wall | Pressure | Direction | Valves |
-|--------|------|----------|-----------|--------|
-| Artery | Thick, elastic | High | Away from heart | No |
-| Vein | Thin | Low | To heart | Yes (semi-lunar) |
-| Capillary | 1 cell thick | Very low | Exchange | No |
+### 2. Fractions with Different Denominators
+1. Find the **LCM (Lowest Common Multiple)** of the denominators.
+2. Convert each fraction into an equivalent fraction with that common denominator.
+3. Add or subtract the numerators, then simplify.
 
-3. **Blood Composition**
-   - 🔴 **Red Blood Cells (Erythrocytes):** Carry O₂ via haemoglobin
-   - ⚪ **White Blood Cells (Leukocytes):** Immune defence
-   - 🟡 **Platelets (Thrombocytes):** Blood clotting
-   - 💛 **Plasma:** Liquid medium transporting nutrients, CO₂, hormones
+**Worked Example:** \`1/3 + 2/5\`
+- LCM of 3 and 5 is **15**
+- \`1/3 = 5/15\` and \`2/5 = 6/15\`
+- \`5/15 + 6/15 = 11/15\`
 
-> 💡 **Exam Tip:** Remember — Pulmonary Artery carries deoxygenated blood (to lungs) and Pulmonary Vein carries oxygenated blood (from lungs) — opposite to the usual rule!`;
+> 💡 **Exam Tip (${levelTag}):** For mixed numbers (like \`2 1/3\`), convert them to improper fractions first (\`7/3\`) before calculating, then simplify your final answer.`
+    };
   }
 
-  if (q.match(/respir|aerobic|anaerobic|atp|glucose oxidat|krebs|glycolysis/)) {
-    return `## 💨 Respiration ${levelNote}
+  // ── MATHEMATICS: QUADRATICS ────────────────────────────────────────────────
+  if (/\b(quadratics?|quadratic\s+equations?|completing\s+the\s+square|discriminant)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Quadratic Equations',
+      answer: `## 📐 Quadratic Equations ${levelNote}
 
-**Definition:** The biochemical process of breaking down glucose to release energy (ATP) in living cells.
-
-### Aerobic Respiration (With Oxygen)
-$$C_6H_{12}O_6 + 6O_2 \\rightarrow 6CO_2 + 6H_2O + \\text{38 ATP}$$
-
-**Stages:**
-1. **Glycolysis** (Cytoplasm) — Glucose → 2 Pyruvate + 2 ATP
-2. **Link Reaction** (Mitochondrial matrix) — Pyruvate → Acetyl CoA + CO₂
-3. **Krebs Cycle** (Mitochondrial matrix) — Generates CO₂ + reduced coenzymes
-4. **Oxidative Phosphorylation** (Inner mitochondrial membrane) — Produces ~34 ATP
-
-### Anaerobic Respiration (Without Oxygen)
-- In **animals/humans:** Glucose → Lactic Acid + 2 ATP *(causes muscle fatigue)*
-- In **yeast/plants:** Glucose → Ethanol + CO₂ + 2 ATP *(fermentation)*
-
-> 💡 **Exam Tip:** Aerobic respiration releases **much more ATP (38)** than anaerobic (2). Always state the location of each stage.`;
-  }
-
-  // ── CHEMISTRY ─────────────────────────────────────────────────────────────
-  if (q.match(/periodic table|element|atomic number|atomic mass|valency|electron configur/)) {
-    return `## ⚗️ The Periodic Table & Atomic Structure ${levelNote}
-
-**Atomic Structure:**
-- **Protons** (positive, in nucleus) = Atomic number (Z)
-- **Neutrons** (neutral, in nucleus) = Mass number − Atomic number
-- **Electrons** (negative, in shells/orbitals)
-
-**Electron Configuration Examples:**
-| Element | Z | Configuration |
-|---------|---|---------------|
-| Hydrogen | 1 | 1 |
-| Carbon | 6 | 2, 4 |
-| Nitrogen | 7 | 2, 5 |
-| Oxygen | 8 | 2, 6 |
-| Sodium | 11 | 2, 8, 1 |
-| Chlorine | 17 | 2, 8, 7 |
-
-### Periodic Table Trends (Across a Period, Left → Right)
-- Atomic radius **decreases** (more protons pull electrons closer)
-- Ionisation energy **increases**
-- Electronegativity **increases**
-
-### Groups
-- **Group I (Alkali Metals):** Na, K, Li — react with water producing H₂
-- **Group VII (Halogens):** F, Cl, Br, I — non-metals, form salts
-- **Group 0/VIII (Noble Gases):** He, Ne, Ar — inert (full outer shell)
-
-> 💡 **Exam Tip:** Valency = number of electrons in the outer shell (or 8 minus that for non-metals).`;
-  }
-
-  if (q.match(/acid|base|alkali|ph|neutralis|salt|indicator|titrat/)) {
-    return `## 🧪 Acids, Bases & Neutralisation ${levelNote}
-
-### Definitions
-- **Acid:** Substance that donates H⁺ ions in solution. pH < 7.
-- **Base:** Substance that accepts H⁺ ions. Soluble bases are called **alkalis**. pH > 7.
-- **Neutral:** pH = 7 (e.g. pure water)
-
-### pH Scale
-$$1 \\leftarrow \\underbrace{\\quad \\text{Acids} \\quad}_{1-6} \\underbrace{\\quad 7 \\quad}_{\\text{Neutral}} \\underbrace{\\quad \\text{Alkalis} \\quad}_{8-14} \\rightarrow 14$$
-
-### Common Acids & Bases
-| Acid | Formula | Base | Formula |
-|------|---------|------|---------|
-| Hydrochloric acid | HCl | Sodium hydroxide | NaOH |
-| Sulphuric acid | H₂SO₄ | Calcium hydroxide | Ca(OH)₂ |
-| Nitric acid | HNO₃ | Ammonia | NH₃ |
-
-### Neutralisation Equation
-$$\\text{Acid} + \\text{Base} \\rightarrow \\text{Salt} + \\text{Water}$$
-$$HCl + NaOH \\rightarrow NaCl + H_2O$$
-
-### Indicators
-| Indicator | Acid Colour | Base Colour |
-|-----------|-------------|-------------|
-| Litmus | Red | Blue |
-| Phenolphthalein | Colourless | Pink |
-| Universal | Red/Orange | Blue/Violet |
-
-> 💡 **Exam Tip:** In titration, record burette readings to 2 decimal places. Calculate the average of concordant results.`;
-  }
-
-  // ── PHYSICS ───────────────────────────────────────────────────────────────
-  if (q.match(/newton|force|motion|velocity|acceleration|momentum|newton.s law/)) {
-    return `## ⚡ Newton's Laws of Motion & Forces ${levelNote}
-
-### Newton's Three Laws
-1. **First Law (Inertia):** An object remains at rest or in uniform motion unless acted upon by an external unbalanced force.
-
-2. **Second Law (F = ma):** The net force on an object equals its mass times acceleration.
-$$F = ma$$
-Where F = Force (Newtons, N), m = mass (kg), a = acceleration (m/s²)
-
-3. **Third Law (Action-Reaction):** For every action, there is an equal and opposite reaction.
-
-### Key Formulae
-| Quantity | Formula | Units |
-|----------|---------|-------|
-| Velocity | $v = u + at$ | m/s |
-| Distance | $s = ut + \\frac{1}{2}at^2$ | m |
-| Momentum | $p = mv$ | kg·m/s |
-| Weight | $W = mg$ | N |
-| Kinetic Energy | $KE = \\frac{1}{2}mv^2$ | J |
-
-**g = 10 m/s² (or 9.8 m/s² in Uganda UNEB exams)**
-
-### Momentum & Impulse
-$$\\text{Impulse} = F \\times t = \\Delta p = m(v - u)$$
-
-**Conservation of Momentum:** In a closed system, total momentum before collision = total momentum after collision.
-
-> 💡 **Exam Tip:** Always draw a free-body diagram showing all forces. State units in every answer.`;
-  }
-
-  if (q.match(/electric|current|voltage|resistance|ohm|circuit|power|watt|ampere|conductor/)) {
-    return `## ⚡ Electricity & Circuits ${levelNote}
-
-### Key Quantities
-| Quantity | Symbol | Unit | Definition |
-|----------|--------|------|------------|
-| Current | I | Ampere (A) | Rate of flow of charge |
-| Voltage (p.d.) | V | Volt (V) | Energy per unit charge |
-| Resistance | R | Ohm (Ω) | Opposition to current flow |
-| Power | P | Watt (W) | Rate of energy transfer |
-| Charge | Q | Coulomb (C) | Q = It |
-
-### Ohm's Law
-$$V = IR$$
-
-### Power Formulae
-$$P = IV = I^2R = \\frac{V^2}{R}$$
-
-### Series & Parallel Circuits
-| Property | Series | Parallel |
-|----------|--------|----------|
-| Current | Same throughout | Splits at junction |
-| Voltage | Splits across components | Same across each branch |
-| Resistance | $R_T = R_1 + R_2 + ...$ | $\\frac{1}{R_T} = \\frac{1}{R_1} + \\frac{1}{R_2} + ...$ |
-
-**Worked Example:** If V = 12V, R = 4Ω, find I:
-$$I = \\frac{V}{R} = \\frac{12}{4} = 3 \\text{ A}$$
-
-> 💡 **Exam Tip:** In UNEB, always show the formula, substitution, and final answer with units.`;
-  }
-
-  if (q.match(/wave|frequency|wavelength|amplitude|sound|light|refract|reflect|diffract|electromagnetic/)) {
-    return `## 🌊 Waves, Light & Sound ${levelNote}
-
-### Wave Properties
-$$v = f\\lambda$$
-Where v = wave speed (m/s), f = frequency (Hz), λ = wavelength (m)
-
-| Property | Definition |
-|----------|------------|
-| Amplitude | Maximum displacement from equilibrium |
-| Frequency | Number of complete waves per second (Hz) |
-| Wavelength | Distance between two successive crests/troughs |
-| Period | Time for one complete wave: $T = 1/f$ |
-
-### Types of Waves
-- **Transverse:** Displacement ⊥ to direction of travel (e.g. light, water waves)
-- **Longitudinal:** Displacement ∥ to direction of travel (e.g. sound)
-
-### Light: Reflection & Refraction
-**Reflection:** Angle of incidence = Angle of reflection
-
-**Snell's Law (Refraction):**
-$$n_1 \\sin\\theta_1 = n_2 \\sin\\theta_2$$
-
-**Refractive index:** $n = \\frac{c}{v} = \\frac{\\sin i}{\\sin r}$
-
-### Electromagnetic Spectrum (low→high frequency)
-Radio → Microwave → Infrared → **Visible Light** → Ultraviolet → X-rays → Gamma rays
-
-> 💡 **Exam Tip:** Sound cannot travel through a vacuum. Light can. Remember this distinction for exam MCQs.`;
-  }
-
-  // ── MATHEMATICS ───────────────────────────────────────────────────────────
-  if (q.match(/quadratic|factori|completing the square|discriminant|formula.*root/)) {
-    return `## 📐 Quadratic Equations ${levelNote}
-
-**Standard Form:** $ax^2 + bx + c = 0$
+**Standard Form:** \`ax² + bx + c = 0\` (where \`a ≠ 0\`)
 
 ### Method 1: Factorisation
-Find two numbers that multiply to $ac$ and add to $b$.
-
-**Example:** Solve $x^2 + 5x + 6 = 0$
-- Numbers: 2 × 3 = 6, 2 + 3 = 5
-- $(x + 2)(x + 3) = 0$
-- $x = -2$ or $x = -3$ ✓
+Find two numbers that multiply to \`ac\` and add to \`b\`.
+- **Example:** \`x² + 5x + 6 = 0\` → \`(x + 2)(x + 3) = 0\` → **\`x = -2\` or \`x = -3\`**
 
 ### Method 2: Quadratic Formula
-$$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$
+\`x = (-b ± √(b² - 4ac)) / 2a\`
 
-**Discriminant:** $\\Delta = b^2 - 4ac$
-- $\\Delta > 0$: Two distinct real roots
-- $\\Delta = 0$: One repeated root
-- $\\Delta < 0$: No real roots (complex)
+**Discriminant (\`Δ = b² - 4ac\`):**
+- \`Δ > 0\`: Two distinct real roots
+- \`Δ = 0\`: One repeated real root
+- \`Δ < 0\`: No real roots
 
 ### Method 3: Completing the Square
-$(x + \\frac{b}{2a})^2 = \\frac{b^2 - 4ac}{4a^2}$
+**Example:** \`x² + 6x + 5 = 0\` → \`(x + 3)² - 9 + 5 = 0\` → \`(x + 3)² = 4\` → \`x + 3 = ±2\` → **\`x = -1\` or \`-5\`**
 
-**Example:** $x^2 + 6x + 5 = 0$
-→ $(x+3)^2 - 9 + 5 = 0$
-→ $(x+3)^2 = 4$
-→ $x = -3 \\pm 2$ → $x = -1$ or $x = -5$
-
-> 💡 **Exam Tip:** Always check your answers by substituting back into the original equation.`;
+> 💡 **Exam Tip (${levelTag}):** Always check your roots by substituting them back into the original equation.`
+    };
   }
 
-  if (q.match(/trigonometry|sine|cosine|tangent|pythagoras|hypotenuse|sin|cos|tan|angle/)) {
-    return `## 📐 Trigonometry & Pythagoras ${levelNote}
+  // ── MATHEMATICS: TRIGONOMETRY ──────────────────────────────────────────────
+  if (/\b(trigonometr\w*|sine\s+rule|cosine\s+rule|pythagor\w*|hypotenuse|soh\s*cah\s*toa)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Trigonometry & Pythagoras',
+      answer: `## 📐 Trigonometry & Pythagoras ${levelNote}
 
-### Pythagoras Theorem (Right-angled triangles)
-$$a^2 + b^2 = c^2$$
-Where $c$ is the hypotenuse (longest side).
+### Pythagoras' Theorem (Right-Angled Triangles)
+\`a² + b² = c²\` (where \`c\` is the hypotenuse)
 
 ### Trigonometric Ratios (SOH-CAH-TOA)
-$$\\sin\\theta = \\frac{\\text{Opposite}}{\\text{Hypotenuse}} \\quad \\cos\\theta = \\frac{\\text{Adjacent}}{\\text{Hypotenuse}} \\quad \\tan\\theta = \\frac{\\text{Opposite}}{\\text{Adjacent}}$$
+- **\`sin θ = Opposite / Hypotenuse\`**
+- **\`cos θ = Adjacent / Hypotenuse\`**
+- **\`tan θ = Opposite / Adjacent\`**
 
-### Key Angle Values
+### Special Angles
 | Angle | sin | cos | tan |
-|-------|-----|-----|-----|
+|---|---|---|---|
 | 0° | 0 | 1 | 0 |
 | 30° | ½ | √3/2 | 1/√3 |
 | 45° | √2/2 | √2/2 | 1 |
 | 60° | √3/2 | ½ | √3 |
 | 90° | 1 | 0 | undefined |
 
-### Sine Rule
-$$\\frac{a}{\\sin A} = \\frac{b}{\\sin B} = \\frac{c}{\\sin C}$$
+### Sine & Cosine Rules (Non-Right Triangles)
+- **Sine Rule:** \`a / sin A = b / sin B = c / sin C\`
+- **Cosine Rule:** \`a² = b² + c² - 2bc cos A\`
 
-### Cosine Rule
-$$a^2 = b^2 + c^2 - 2bc\\cos A$$
-
-**Worked Example:** Triangle with hypotenuse 10, angle 30°. Find opposite:
-$$\\text{Opposite} = 10 \\times \\sin 30° = 10 \\times 0.5 = 5$$
-
-> 💡 **Exam Tip:** Always check your calculator is in DEGREE mode (not radians) for UNEB exams.`;
+> 💡 **Exam Tip (${levelTag}):** Make sure your calculator is in **DEGREE (DEG)** mode before UNEB exams.`
+    };
   }
 
-  if (q.match(/statistic|mean|median|mode|range|standard deviation|probability|histogram|frequency/)) {
-    return `## 📊 Statistics & Probability ${levelNote}
+  // ── MATHEMATICS: CALCULUS ──────────────────────────────────────────────────
+  if (/\b(calculus|differentiation|integration|integration\s+by\s+parts|derivatives?|integrals?)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Calculus',
+      answer: `## 📐 Calculus: Differentiation & Integration ${levelNote}
 
-### Measures of Central Tendency
-Given data: 3, 5, 7, 7, 9, 11, 14
+### Differentiation (Rate of Change / Gradient)
+- Power rule: If \`y = axⁿ\`, then \`dy/dx = a·n·xⁿ⁻¹\`
+- Product rule: \`d(uv)/dx = u(dv/dx) + v(du/dx)\`
+- Chain rule: \`dy/dx = (dy/du) × (du/dx)\`
 
-| Measure | Formula | Example |
-|---------|---------|---------|
-| **Mean** | $\\bar{x} = \\frac{\\sum x}{n}$ | $(3+5+7+7+9+11+14)/7 = 8$ |
-| **Median** | Middle value (sorted) | 7 |
-| **Mode** | Most frequent | 7 |
-| **Range** | Max − Min | 14 − 3 = 11 |
+### Integration (Reverse of Differentiation)
+- Power rule: \`∫ xⁿ dx = xⁿ⁺¹/(n + 1) + C\` (for \`n ≠ -1\`)
+- **Integration by Parts:** \`∫ u dv = uv - ∫ v du\`
 
-### Standard Deviation
-$$\\sigma = \\sqrt{\\frac{\\sum(x - \\bar{x})^2}{n}}$$
+**Worked Example (Integration by Parts):** Find \`∫ x eˣ dx\`
+1. Let \`u = x\` (\`du = dx\`) and \`dv = eˣ dx\` (\`v = eˣ\`)
+2. Apply formula: \`∫ x eˣ dx = x eˣ - ∫ eˣ dx = x eˣ - eˣ + C = eˣ(x - 1) + C\`
+
+> 💡 **Exam Tip (${levelTag}):** Never forget the constant of integration **\`+ C\`** for indefinite integrals in UACE Pure Maths.`
+    };
+  }
+
+  // ── MATHEMATICS: STATISTICS & PROBABILITY ──────────────────────────────────
+  if (/\b(statistics?|standard\s+deviation|probabilit\w*|histograms?|cumulative\s+frequency|mean\s+median\s+mode)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Statistics & Probability',
+      answer: `## 📊 Statistics & Probability ${levelNote}
+
+### Measures of Central Tendency & Spread
+Given data: \`3, 5, 7, 7, 9, 11, 14\`
+| Measure | Definition / Formula | Result |
+|---|---|---|
+| **Mean** | \`Sum of values ÷ Number of values\` | \`56 ÷ 7 = 8\` |
+| **Median** | Middle value when ordered | \`7\` |
+| **Mode** | Most frequent value | \`7\` |
+| **Range** | \`Maximum − Minimum\` | \`14 − 3 = 11\` |
 
 ### Probability
-$$P(A) = \\frac{\\text{Number of favourable outcomes}}{\\text{Total number of outcomes}}$$
+\`P(A) = Number of favourable outcomes ÷ Total possible outcomes\`
+- \`0 ≤ P(A) ≤ 1\`
+- Independent events (AND): \`P(A ∩ B) = P(A) × P(B)\`
+- Mutually exclusive events (OR): \`P(A ∪ B) = P(A) + P(B)\`
 
-- $P(A \\cup B) = P(A) + P(B) - P(A \\cap B)$ *(OR rule)*
-- $P(A \\cap B) = P(A) \\times P(B)$ *(AND rule — independent events)*
-- $0 \\leq P(A) \\leq 1$
-
-### Types of Data
-- **Discrete:** Countable values (e.g. number of students)
-- **Continuous:** Measurable values (e.g. height, mass)
-
-> 💡 **Exam Tip:** For grouped data, use class midpoints to calculate the mean.`;
+> 💡 **Exam Tip (${levelTag}):** For grouped frequency tables, calculate the mean using class **midpoints** (\`x\`) and \`Σfx / Σf\`.`
+    };
   }
 
-  // ── HISTORY & CRE ─────────────────────────────────────────────────────────
-  if (q.match(/histor|ancient|civil|war|revolution|coloni|independence|empire|kingdom/)) {
-    return `## 📜 History ${levelNote}
+  // ── BIOLOGY: PHOTOSYNTHESIS ────────────────────────────────────────────────
+  if (/\b(photosynthes\w*|chlorophyll|calvin\s+cycle|light[- ]dependent|dark\s+reaction)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Photosynthesis',
+      answer: `## 🌿 Photosynthesis ${levelNote}
 
-### What is History?
-History is the systematic study and interpretation of past human events, societies, actions, and their causes and effects.
+**Definition:** Photosynthesis is the process by which green plants use **sunlight energy** (trapped by chlorophyll), **water**, and **carbon dioxide** to manufacture **glucose** and release **oxygen**.
 
-### Uganda's History — Key Milestones
-| Period | Event |
-|--------|-------|
-| Pre-colonial | Kingdoms of Buganda, Bunyoro, Ankole, Toro |
+**Overall Equation:**
+- Word: \`Carbon dioxide + Water → (Sunlight, Chlorophyll) → Glucose + Oxygen\`
+- Chemical: \`6CO₂ + 6H₂O → C₆H₁₂O₆ + 6O₂\`
+
+### Two Main Stages
+1. **Light-Dependent Stage (Grana/Thylakoids):** Light energy splits water molecules (**photolysis**) into hydrogen ions and oxygen gas; ATP and NADPH are formed.
+2. **Light-Independent Stage / Calvin Cycle (Stroma):** CO₂ is reduced using ATP and NADPH to synthesise glucose.
+
+### Limiting Factors
+| Factor | Effect on Rate |
+|---|---|
+| Light intensity | Increases rate until another factor becomes limiting |
+| CO₂ concentration | Increases rate up to saturation point |
+| Temperature | Increases up to optimum (~25–35°C); enzymes denature above ~40°C |
+
+> 💡 **Exam Tip (${levelTag}):** In UNEB Biology, state **both** the word and balanced chemical equation, and mention the site (chloroplast).`
+    };
+  }
+
+  // ── BIOLOGY: OSMOSIS & DIFFUSION ───────────────────────────────────────────
+  if (/\b(osmosis|diffusion|active\s+transport|plasmolysis|turgor|semi-?permeable)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Transport Across Membranes',
+      answer: `## 🔬 Diffusion, Osmosis & Active Transport ${levelNote}
+
+| Process | Definition | Energy (ATP)? | Membrane Needed? |
+|---|---|---|---|
+| **Diffusion** | Movement of particles from high concentration to low concentration | No (passive) | Not required |
+| **Osmosis** | Movement of **water molecules** from high water potential (dilute) to low water potential (concentrated) across a selectively permeable membrane | No (passive) | Yes |
+| **Active Transport** | Movement of ions/molecules **against** a concentration gradient (low → high) | Yes (ATP) | Yes (carrier proteins) |
+
+### Effects of Osmosis on Cells
+- **Plant cell in hypotonic (dilute) solution:** Absorbs water, becomes **turgid** (cell wall prevents bursting).
+- **Plant cell in hypertonic (concentrated) solution:** Loses water, cytoplasm shrinks away from cell wall (**plasmolysis**).
+- **Animal cell in pure water:** Swells and bursts (**haemolysis** in red blood cells) because it lacks a cell wall.
+
+> 💡 **Exam Tip (${levelTag}):** Always include **"water molecules"** and **"semi-permeable / selectively permeable membrane"** in your definition of osmosis.`
+    };
+  }
+
+  // ── BIOLOGY: PARTS OF A FLOWER / PLANT REPRODUCTION ────────────────────────
+  if (/\b(parts\s+of\s+a?\s*flower|pollination|stamen|pistil|carpel|sepal|anther|stigma)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Parts of a Flower',
+      answer: `## 🌸 Parts of a Flower and Their Functions ${levelNote}
+
+A typical flowering plant reproduces sexually using the flower:
+
+| Part | Structure / Group | Function |
+|---|---|---|
+| **Sepals** | Outermost green leaf-like ring (calyx) | Protect the flower while it is still a bud |
+| **Petals** | Brightly coloured ring (corolla) | Attract insects/birds for pollination |
+| **Anther** | Male part (part of stamen) | Produces pollen grains (male gametes) |
+| **Filament** | Male part (part of stamen) | Holds the anther up to expose pollen |
+| **Stigma** | Female part (top of pistil/carpel) | Sticky surface that receives pollen grains |
+| **Style** | Female part (stalk of pistil) | Connects stigma to ovary; pollen tube grows down it |
+| **Ovary** | Female part (base of pistil) | Contains **ovules** (female gametes); develops into fruit after fertilisation |
+
+> 💡 **Exam Tip (${levelTag}):** Know the difference between **insect-pollinated** flowers (bright petals, nectar, sticky pollen) and **wind-pollinated** flowers (small/dull petals, feathery stigma, light smooth pollen).`
+    };
+  }
+
+  // ── BIOLOGY: WATER CYCLE ───────────────────────────────────────────────────
+  if (/\b(water\s+cycle|hydrological\s+cycle)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'The Water Cycle',
+      answer: `## 💧 The Water Cycle (Hydrological Cycle) ${levelNote}
+
+The water cycle is the continuous movement of water between the Earth's surface, living organisms, and the atmosphere.
+
+### Step-by-Step Stages
+1. **Evaporation:** Heat from the sun turns liquid water from lakes (e.g. Lake Victoria), rivers, and soil into water vapour.
+2. **Transpiration:** Plants release water vapour through tiny leaf pores (**stomata**) into the air.
+3. **Condensation:** As warm water vapour rises and cools high in the atmosphere, it condenses into tiny water droplets around dust particles to form **clouds**.
+4. **Precipitation:** When droplets in clouds become too heavy, water falls back to Earth as **rain**, hail, or snow.
+5. **Collection & Surface Runoff:** Rainwater flows over land into streams, rivers, lakes, or soaks into the soil (**infiltration**) to replenish groundwater.
+
+> 💡 **Exam Tip (${levelTag}):** Always label **Evaporation**, **Transpiration**, **Condensation**, **Precipitation**, and **Runoff** when drawing the water cycle diagram.`
+    };
+  }
+
+  // ── BIOLOGY: LIFE CYCLE OF A BUTTERFLY ─────────────────────────────────────
+  if (/\b(butterfly|metamorphosis|chrysalis|caterpillar)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Life Cycle of a Butterfly',
+      answer: `## 🦋 Life Cycle of a Butterfly (Complete Metamorphosis) ${levelNote}
+
+A butterfly goes through **complete metamorphosis**, meaning it has **four distinct stages**:
+
+1. **Egg:** Laid by an adult female butterfly on the underside of host plant leaves.
+2. **Larva (Caterpillar):** Hatches from the egg; feeds heavily on leaves and moults several times as it grows rapidly.
+3. **Pupa (Chrysalis):** Non-feeding resting stage enclosed in a protective case; inside, larval tissues break down and reorganise into adult structures.
+4. **Adult (Imago):** Emerges with wings, dries them, and flies to feed on nectar and reproduce.
+
+> 💡 **Exam Tip (${levelTag}):** Contrast **complete metamorphosis** (4 stages: butterfly, housefly, mosquito) with **incomplete metamorphosis** (3 stages: egg → nymph → adult, e.g. grasshopper, cockroach).`
+    };
+  }
+
+  // ── BIOLOGY: HUMAN BODY ORGANS / DIGESTION ─────────────────────────────────
+  if (/\b(organs?\s+of\s+the\s+human\s+body|human\s+organs?|digestive\s+system|digestion)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Human Body Organs',
+      answer: `## 🫀 Major Organs of the Human Body ${levelNote}
+
+| Organ | System | Main Function |
+|---|---|---|
+| **Brain** | Nervous | Controls thoughts, memory, movement, and body coordination |
+| **Heart** | Circulatory | Pumps blood containing oxygen and nutrients around the body |
+| **Lungs** | Respiratory | Exchange gases: take in oxygen (O₂) and remove carbon dioxide (CO₂) |
+| **Stomach & Intestines** | Digestive | Break down food and absorb nutrients and water into the blood |
+| **Liver** | Digestive / Metabolic | Produces bile, detoxifies harmful substances, stores glycogen |
+| **Kidneys** | Excretory | Filter blood to remove urea, excess salts, and water as urine |
+| **Skin** | Integumentary | Protects against germs, regulates temperature via sweat |
+
+> 💡 **Exam Tip (${levelTag}):** In UNEB Science/Biology, link each organ to **what goes in**, **what comes out**, and **its system**.`
+    };
+  }
+
+  // ── BIOLOGY: CELL DIVISION & GENETICS / DNA ────────────────────────────────
+  if (/\b(cell\s+divis\w*|mitosis|meiosis|chromosomes?|dna\s+replication|protein\s+synthesis|genetics|heredit\w*|mendel\w*)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Cell Division, DNA & Genetics',
+      answer: `## 🔬 Cell Division, DNA & Genetics ${levelNote}
+
+### Mitosis vs Meiosis
+| Feature | Mitosis | Meiosis |
+|---|---|---|
+| **Purpose** | Growth & tissue repair | Production of gametes (sex cells) |
+| **Daughter cells** | **2** genetically identical diploid (\`2n\`) cells | **4** genetically varied haploid (\`n\`) cells |
+| **Crossing over** | No | Yes (Prophase I — creates variation) |
+
+### DNA Replication & Protein Synthesis
+1. **DNA Replication (Semi-conservative):** Helicase unzips the double helix; **DNA polymerase** pairs free nucleotides (\`A–T\`, \`C–G\`) to build two identical DNA molecules.
+2. **Transcription (Nucleus):** **RNA polymerase** makes a complementary **mRNA** strand from the DNA template (\`A–U\`, \`C–G\`).
+3. **Translation (Ribosome):** **tRNA** anticodons match mRNA codons to assemble amino acids into a polypeptide chain.
+
+### Mendelian Genetics
+- **Monohybrid cross (\`Tt × Tt\`):** Genotypes \`1 TT : 2 Tt : 1 tt\`; Phenotypes \`3 Dominant : 1 Recessive\`.
+
+> 💡 **Exam Tip (${levelTag}):** Always show parental genotypes, gametes in circles, and a **Punnett square** in genetics questions.`
+    };
+  }
+
+  // ── BIOLOGY: CIRCULATORY SYSTEM ────────────────────────────────────────────
+  if (/\b(circulat\w*|heart|blood\s+vessels?|blood\s+groups?|arteries|artery|veins?|capillar\w*|haemoglobin|hemoglobin)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Human Circulatory System & Blood',
+      answer: `## ❤️ The Human Circulatory System & Blood Groups ${levelNote}
+
+**Function:** Transports oxygen, digested nutrients, hormones, and heat; removes CO₂ and urea; defends against infection.
+
+### Double Circulation
+- **Pulmonary circuit:** Right Ventricle → Pulmonary Artery → Lungs (oxygenation) → Pulmonary Vein → Left Atrium
+- **Systemic circuit:** Left Ventricle → Aorta → Body tissues → Vena Cava → Right Atrium
+
+### Blood Vessels
+| Vessel | Wall | Valves | Direction |
+|---|---|---|---|
+| **Artery** | Thick, muscular & elastic | No (except aorta/pulmonary base) | Away from heart (high pressure) |
+| **Vein** | Thin, wider lumen | Yes (prevent backflow) | Towards heart (low pressure) |
+| **Capillary** | 1 cell thick | No | Site of exchange with tissues |
+
+### Blood Groups (ABO System)
+- **Group A** (A antigen, anti-B antibody) | **Group B** (B antigen, anti-A) | **Group AB** (universal recipient) | **Group O** (universal donor)
+
+> 💡 **Exam Tip (${levelTag}):** The **pulmonary artery** is the only artery carrying deoxygenated blood, and the **pulmonary vein** is the only vein carrying oxygenated blood.`
+    };
+  }
+
+  // ── BIOLOGY: RESPIRATION ───────────────────────────────────────────────────
+  if (/\b(respirat\w*|aerobic|anaerobic|glycolysis|krebs\s+cycle)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Respiration',
+      answer: `## 💨 Cellular Respiration ${levelNote}
+
+**Definition:** Respiration is the enzyme-controlled breakdown of glucose inside living cells to release usable energy (**ATP**).
+
+### Aerobic Respiration (With Oxygen)
+\`C₆H₁₂O₆ + 6O₂ → 6CO₂ + 6H₂O + 38 ATP\`
+1. **Glycolysis** (Cytoplasm) → 2 Pyruvate + 2 ATP
+2. **Link Reaction & Krebs Cycle** (Mitochondrial matrix) → CO₂ + NADH/FADH₂
+3. **Oxidative Phosphorylation** (Cristae) → ~34 ATP
+
+### Anaerobic Respiration (Without Oxygen)
+- **In animals:** \`Glucose → Lactic acid + 2 ATP\` *(causes muscle cramp/oxygen debt)*
+- **In yeast/plants:** \`Glucose → Ethanol + CO₂ + 2 ATP\` *(fermentation)*
+
+> 💡 **Exam Tip (${levelTag}):** Never confuse **breathing** (gaseous exchange) with **respiration** (chemical release of ATP inside cells).`
+    };
+  }
+
+  // ── CHEMISTRY: CHEMICAL BONDING ────────────────────────────────────────────
+  if (/\b(chemical\s+bond\w*|ionic\s+bond\w*|covalent\s+bond\w*|metallic\s+bond\w*)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Ionic & Covalent Chemical Bonding',
+      answer: `## ⚛️ Ionic and Covalent Chemical Bonding ${levelNote}
+
+Atoms bond to achieve a stable full outer electron shell (octet/duplet).
+
+| Feature | Ionic (Electrovalent) Bonding | Covalent Bonding |
+|---|---|---|
+| **How it forms** | **Transfer** of electrons from a metal to a non-metal | **Sharing** of electron pairs between non-metals |
+| **Particles formed** | Positive cations & negative anions (held by electrostatic attraction) | Neutral molecules |
+| **Melting/Boiling point** | High (strong giant ionic lattice) | Usually low (weak intermolecular forces, except giant structures like diamond) |
+| **Electrical conductivity** | Conducts when **molten or dissolved** in water | Does not conduct electricity (no free ions) |
+| **Examples** | Sodium chloride (\`NaCl\`), Magnesium oxide (\`MgO\`) | Water (\`H₂O\`), Methane (\`CH₄\`), Carbon dioxide (\`CO₂\`) |
+
+> 💡 **Exam Tip (${levelTag}):** When drawing dot-and-cross diagrams, show **brackets and charges** (\`[Na]⁺ [Cl]⁻\`) for ionic bonds, and **overlapping circles** for covalent bonds.`
+    };
+  }
+
+  // ── CHEMISTRY: HABER PROCESS & LE CHATELIER ────────────────────────────────
+  if (/\b(haber\s+process|le\s+chatelier|ammonia\s+production|dynamic\s+equilibrium)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Haber Process & Le Chatelier’s Principle',
+      answer: `## ⚗️ The Haber Process & Le Chatelier's Principle ${levelNote}
+
+**Le Chatelier's Principle:** If a system at dynamic equilibrium is subjected to a change in temperature, pressure, or concentration, the equilibrium shifts to oppose that change.
+
+### The Haber Process (Industrial Ammonia Production)
+\`N₂(g) + 3H₂(g) ⇌ 2NH₃(g)    ΔH = -92 kJ/mol (exothermic)\`
+
+| Condition | Choice | Explanation (Le Chatelier & Kinetics) |
+|---|---|---|
+| **Temperature** | **450 °C** (compromise) | Forward reaction is exothermic, so low temp favours NH₃, but too low makes the rate too slow |
+| **Pressure** | **200 atm** | 4 moles of gas on left → 2 moles on right; high pressure shifts equilibrium right toward NH₃ |
+| **Catalyst** | **Finely divided Iron (Fe)** | Speeds up both forward and reverse reactions equally to reach equilibrium faster |
+
+> 💡 **Exam Tip (${levelTag}):** Remember a catalyst increases the **rate** of reaching equilibrium, **not** the equilibrium yield.`
+    };
+  }
+
+  // ── CHEMISTRY: PERIODIC TABLE & ATOMIC STRUCTURE ───────────────────────────
+  if (/\b(periodic\s+table|atomic\s+structure|atomic\s+number|mass\s+number|valency|electron\s+config\w*)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Periodic Table & Atomic Structure',
+      answer: `## ⚗️ The Periodic Table & Atomic Structure ${levelNote}
+
+- **Protons (+)** in nucleus = Atomic number (\`Z\`)
+- **Neutrons (0)** in nucleus = Mass number (\`A\`) − Atomic number (\`Z\`)
+- **Electrons (−)** orbit in shells (e.g. Sodium \`Z = 11\` → \`2, 8, 1\`; Chlorine \`Z = 17\` → \`2, 8, 7\`)
+
+### Key Groups
+- **Group I (Alkali Metals — Li, Na, K):** Very reactive metals; react with water to form alkaline solutions + H₂ gas.
+- **Group VII (Halogens — F, Cl, Br, I):** Reactive non-metals with valency 1; reactivity decreases down the group.
+- **Group VIII / 0 (Noble Gases — He, Ne, Ar):** Full outer shells, chemically unreactive.
+
+> 💡 **Exam Tip (${levelTag}):** Group number = number of outer-shell electrons; Period number = number of occupied electron shells.`
+    };
+  }
+
+  // ── CHEMISTRY: ACIDS, BASES & SALTS ────────────────────────────────────────
+  if (/\b(acids?|bases?|alkalis?|ph\s*(?:scale|value|level)?|neutralis\w*|salts?|indicators?|titrations?)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Acids, Bases & Neutralisation',
+      answer: `## 🧪 Acids, Bases & Neutralisation ${levelNote}
+
+- **Acid:** Proton (H⁺) donor; produces H⁺ ions in water; **pH < 7** (e.g. \`HCl\`, \`H₂SO₄\`, \`HNO₃\`).
+- **Base:** Proton (H⁺) acceptor; soluble bases are **alkalis** producing OH⁻ ions; **pH > 7** (e.g. \`NaOH\`, \`KOH\`, \`NH₃\`).
+- **Neutralisation:** \`Acid + Base → Salt + Water\` (e.g. \`HCl + NaOH → NaCl + H₂O\`).
+
+### Common Indicators
+| Indicator | Acid Colour | Alkali Colour |
+|---|---|---|
+| Litmus | Red | Blue |
+| Phenolphthalein | Colourless | Pink |
+| Methyl orange | Red/Pink | Yellow |
+
+> 💡 **Exam Tip (${levelTag}):** In titration calculations, always convert volume from cm³ to dm³ (divide by 1000) before using \`moles = molarity × volume(dm³)\`.`
+    };
+  }
+
+  // ── PHYSICS: NEWTON'S LAWS & MOTION ────────────────────────────────────────
+  if (/\b(newton|newtons?|laws?\s+of\s+motion|momentum|impulse|kinematics|acceleration)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: "Newton's Laws of Motion",
+      answer: `## ⚡ Newton's Laws of Motion ${levelNote}
+
+1. **First Law (Inertia):** An object remains at rest or moves at constant velocity unless acted upon by a resultant external force. *(Example: passengers lurch forward when a bus brakes suddenly.)*
+2. **Second Law:** The rate of change of momentum is directly proportional to the applied resultant force: **\`F = ma\`** (Force in N, mass in kg, acceleration in m/s²).
+3. **Third Law:** For every action force, there is an equal and opposite reaction force acting on different bodies. *(Example: rocket exhaust pushes down, rocket accelerates up.)*
+
+### Equations of Uniformly Accelerated Motion
+- \`v = u + at\`
+- \`s = ut + ½at²\`
+- \`v² = u² + 2as\`
+
+> 💡 **Exam Tip (${levelTag}):** In UNEB Physics, use \`g = 10 m/s²\` unless \`9.8 m/s²\` is stated in the question, and always include SI units.`
+    };
+  }
+
+  // ── PHYSICS: ELECTRICITY & ELECTROMAGNETIC INDUCTION ──────────────────────
+  if (/\b(electromagnetic\s+induction|faraday|lenz|transformer|generator|dynamo)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Electromagnetic Induction',
+      answer: `## ⚡ Electromagnetic Induction ${levelNote}
+
+**Definition:** Electromagnetic induction is the production of an induced electromotive force (e.m.f.) across a conductor whenever the magnetic flux linking it changes.
+
+### Key Laws
+1. **Faraday's Law:** The magnitude of the induced e.m.f. is directly proportional to the rate of change of magnetic flux linkage.
+2. **Lenz's Law:** The direction of the induced current always opposes the change in magnetic flux producing it *(conservation of energy)*.
+
+### Transformers
+\`V_s / V_p = N_s / N_p\` (for an ideal transformer, \`V_p I_p = V_s I_s\`)
+- **Step-up transformer:** \`N_s > N_p\` (increases voltage for long-distance transmission, reducing \`I²R\` heat losses).
+- **Step-down transformer:** \`N_s < N_p\` (reduces voltage for safe domestic use).
+
+> 💡 **Exam Tip (${levelTag}):** Transformers only work on **alternating current (a.c.)** because a changing magnetic field is required.`
+    };
+  }
+
+  if (/\b(electric\w*|ohm'?s\s+law|circuits?|voltage|current|resistance|ampere)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Electricity & Circuits',
+      answer: `## ⚡ Electricity & Circuits ${levelNote}
+
+- **Ohm's Law:** At constant temperature, current through a metallic conductor is directly proportional to potential difference: **\`V = IR\`**.
+- **Power:** \`P = IV = I²R = V²/R\` (Watts, W)
+- **Charge:** \`Q = It\` (Coulombs, C)
+
+### Series vs Parallel Circuits
+| Property | Series | Parallel |
+|---|---|---|
+| Current | Same everywhere | Splits at junctions |
+| Voltage | Shared across components | Same across each branch |
+| Total Resistance | \`R_T = R₁ + R₂\` | \`1/R_T = 1/R₁ + 1/R₂\` |
+
+> 💡 **Exam Tip (${levelTag}):** Ammeters have low resistance and connect in **series**; voltmeters have high resistance and connect in **parallel**.`
+    };
+  }
+
+  // ── PHYSICS: WAVES, LIGHT, SOUND & QUANTUM ─────────────────────────────────
+  if (/\b(quantum\s+mechanics|photoelectric\s+effect|planck|photon|work\s+function)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Photoelectric Effect & Quantum Physics',
+      answer: `## ⚡ Quantum Mechanics & The Photoelectric Effect ${levelNote}
+
+**Photoelectric Effect:** The emission of electrons from a clean metal surface when illuminated by electromagnetic radiation of frequency above a **threshold frequency (\`f₀\`)**.
+
+### Einstein's Photoelectric Equation
+\`hf = Φ + KE_max = hf₀ + ½mv_max²\`
+- \`h\` = Planck's constant (\`6.63 × 10⁻³⁴ J·s\`)
+- \`Φ = hf₀\` = Work function (minimum energy needed to eject an electron)
+
+### Key Observations (Explained by Photon Theory, Not Wave Theory)
+1. Electrons are emitted **instantaneously** if \`f ≥ f₀\`, regardless of intensity.
+2. Increasing **frequency** increases maximum kinetic energy (\`KE_max\`) of emitted electrons.
+3. Increasing **intensity** increases the **number** of electrons emitted per second (photoelectric current), provided \`f ≥ f₀\`.
+
+> 💡 **Exam Tip (${levelTag}):** In UACE Physics, convert electron-volts (eV) to Joules by multiplying by \`1.6 × 10⁻¹⁹\` before solving for velocity or frequency.`
+    };
+  }
+
+  if (/\b(waves?|wavelengths?|sound\s+waves?|refract\w*|reflect\w*|diffract\w*|snell|electromagnetic\s+spectrum)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Waves, Light & Sound',
+      answer: `## 🌊 Waves, Light & Sound ${levelNote}
+
+**Wave Equation:** \`v = fλ\` (where \`v\` = speed in m/s, \`f\` = frequency in Hz, \`λ\` = wavelength in m).
+- **Transverse waves** (e.g. light, water): vibrations perpendicular to travel direction.
+- **Longitudinal waves** (e.g. sound): vibrations parallel to travel direction; cannot travel through a vacuum.
+- **Snell's Law:** \`n₁ sin θ₁ = n₂ sin θ₂\`
+
+> 💡 **Exam Tip (${levelTag}):** Remember the EM spectrum order from longest wavelength to shortest: Radio → Microwave → Infrared → Visible → UV → X-rays → Gamma.`
+    };
+  }
+
+  // ── HISTORY & UGANDA/WORLD HISTORY ─────────────────────────────────────────
+  if (/\b(first\s+world\s+war|world\s+war\s*(?:1|i)|ww1|wwi)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Causes of the First World War (1914–1918)',
+      answer: `## 📜 Causes of the First World War (1914–1918) ${levelNote}
+
+Historians summarise the long-term causes with **MAIN**, plus the immediate trigger:
+
+1. **Militarism & Arms Race:** Britain and Germany competed intensely to build dreadnought battleships and massive standing armies.
+2. **Alliances:** Europe split into two rival armed camps — the **Triple Entente** (Britain, France, Russia) and the **Triple Alliance** (Germany, Austria-Hungary, Italy).
+3. **Imperialism:** Rivalry over African and Asian colonies (e.g. Moroccan Crises of 1905 & 1911) heightened tension.
+4. **Nationalism:** Balkan nationalism ("powder keg of Europe") threatened Austria-Hungary; Serbia sought union with Slavic peoples.
+5. **Immediate Trigger (28 June 1914):** Assassination of Archduke **Franz Ferdinand** of Austria-Hungary in Sarajevo by **Gavrilo Princip** (Black Hand) led Austria-Hungary to declare war on Serbia, triggering the alliance system.
+
+> 💡 **Exam Tip (${levelTag}):** Distinguish clearly between **long-term causes** (alliances, arms race, imperialism, nationalism) and the **immediate cause** (Sarajevo assassination).`
+    };
+  }
+
+  if (/\b(history|uganda\s+agreement|independence|pre-?colonial|buganda|bunyoro|idi\s+amin|obote|museveni|nationalism|pan-?african\w*|world\s+war|colonial\w*)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'History Essay & Uganda History',
+      answer: `## 📜 History ${levelNote}
+
+### Key Milestones in Uganda's History
+| Year | Milestone |
+|---|---|
+| Pre-colonial | Organised kingdoms (Buganda, Bunyoro, Ankole, Toro) and chieftaincies |
 | 1894 | Uganda declared a British Protectorate |
-| 1900 | Uganda Agreement signed with Buganda |
-| 1952 | Ben Kiwanuka founds Democratic Party (DP) |
-| 1960 | Uganda National Congress (UNC) splits |
-| **9 Oct 1962** | **Uganda gains Independence** |
-| 1962–1966 | Sir Edward Mutesa II (President), Milton Obote (PM) |
-| 1971 | Idi Amin Dada seizes power in coup |
-| 1979 | Amin ousted; UNLF forms transitional government |
-| 1986 | Yoweri Museveni captures Kampala; NRM takes power |
+| 1900 | Buganda Agreement signed |
+| **9 Oct 1962** | **Uganda gains Independence** (Apollo Milton Obote as Prime Minister; Sir Edward Mutesa II as President in 1963) |
+| 1971–1979 | Idi Amin's military regime; ousted in 1979 |
+| 1986 | NRM led by Yoweri Museveni takes power |
 
-### African Independence Movements (O-Level)
-- **Nationalism:** The desire of African people for self-rule
-- **Pan-Africanism:** Unity of all African peoples (Kwame Nkrumah — Ghana)
-- **First Independent African state:** **Ghana, 1957** (sub-Saharan Africa)
-- **OAU:** Organisation of African Unity founded 1963, Addis Ababa
+### How to Write a Grade-A History Essay
+1. **Introduction:** Define key terms and state the time period/context directly.
+2. **Body Paragraphs (PEEL):** Point → Explanation → Specific Evidence (dates, names, places) → Link back to the question.
+3. **Balance:** Address both sides if asked *"To what extent..."* or *"Assess..."*.
+4. **Conclusion:** Give a clear summary judgement without introducing new points.
 
-### Sources of History
-Primary (diaries, artefacts, oral tradition) vs Secondary (textbooks, documentaries)
-
-> 💡 **Exam Tip:** Structure History essays with: Introduction → Causes/Factors → Events → Effects → Conclusion.`;
+> 💡 **Exam Tip (${levelTag}):** Avoid vague storytelling—UNEB examiners award marks for **distinct, well-explained points** backed by names, dates, and outcomes.`
+    };
   }
 
-  // ── GEOGRAPHY ─────────────────────────────────────────────────────────────
-  if (q.match(/geograph|climate|weather|erosion|soil|population|agricultur|mineral|river|lake victoria/)) {
-    return `## 🌍 Geography ${levelNote}
+  // ── GEOGRAPHY: UGANDA PHYSICAL FEATURES, DEFORESTATION, SOIL EROSION ───────
+  if (/\b(deforestation|afforestation|reforestation)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Deforestation in Uganda',
+      answer: `## 🌳 Deforestation in Uganda ${levelNote}
 
-### Uganda's Geography
-- **Location:** East-Central Africa; straddles the Equator (1°N–4°S, 30°E–35°E)
-- **Area:** 241,551 km² (including water bodies)
-- **Neighbours:** Kenya (E), Tanzania (S), Rwanda (SW), DRC (W), South Sudan (N)
-- **Capital:** Kampala
-- **Major Lakes:** Victoria, Albert, Edward, Kyoga, George, Bunyonyi
+**Definition:** Deforestation is the large-scale clearing or destruction of natural forests (such as Mabira, Budongo, and Bugoma) faster than they are replaced.
 
-### Climate of Uganda
-| Type | Region | Rainfall | Temperature |
-|------|--------|----------|-------------|
-| Equatorial | South/Central | Bimodal (Mar-May, Oct-Dec) | 20–25°C |
-| Modified equatorial | North | Unimodal (Apr-Oct) | 25–30°C |
-| Semi-arid | North-East (Karamoja) | < 750mm/year | 30°C+ |
+### Main Causes in Uganda
+- Demand for **charcoal and firewood** (primary cooking energy)
+- Clearing land for **agriculture** and settlement due to rapid population growth
+- Commercial **logging/timber** harvesting and brick-making
 
-### Soil Erosion
-**Agents:** Water, wind, glaciers, mass movement
+### Effects
+1. **Soil erosion & landslides** (e.g. Mt. Elgon / Bududa) due to loss of tree roots
+2. **Climate disruption** — reduced rainfall reliability, prolonged droughts, higher local temperatures
+3. **Loss of biodiversity** — destruction of habitats for chimpanzees, birds, and medicinal plants
+4. **Silting of lakes and rivers** from washed-away topsoil
 
-**Types of Water Erosion:**
-1. Splash erosion — raindrops hit bare soil
-2. Sheet erosion — thin layer washed away
-3. Rill erosion — small channels form
-4. Gully erosion — deep channels cut (most severe)
+### Solutions
+- Afforestation & re-afforestation (NFA tree-planting campaigns)
+- Promoting energy-saving stoves, biogas, and solar/hydro electricity
+- Enforcing forest reserve laws and agroforestry
 
-**Prevention:** Terracing, mulching, cover crops, contour ploughing, afforestation
+> 💡 **Exam Tip (${levelTag}):** Cite real Ugandan examples (**Mabira Forest**, **Budongo Forest**, **Mt. Elgon**) to score full marks.`
+    };
+  }
 
-### Population
-- Uganda population ~47 million (2024 est.)
-- High growth rate ~3.6% per annum
-- Youthful population (50%+ under 15 years)
+  if (/\b(physical\s+features|uganda\s+geography|rift\s+valley|rwenzori|mount\s+elgon|lake\s+victoria|river\s+nile|soil\s+erosion|climate\s+of\s+uganda)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Geography of Uganda',
+      answer: `## 🌍 Geography & Physical Features of Uganda ${levelNote}
 
-> 💡 **Exam Tip:** Always use sketch maps where relevant — label clearly with a title, key, and north arrow.`;
+### Major Physical Features of Uganda
+1. **Plateau:** Covers most of central Uganda (~1,000–1,400 m above sea level).
+2. **Mountains:**
+   - **Mt. Rwenzori** (Block/Horst mountain on DRC border — Margherita Peak, 5,109 m, snow-capped)
+   - **Mt. Elgon** (Volcanic mountain in Eastern Uganda — 4,321 m)
+   - **Mufumbiro Ranges** (Volcanic mountains in South-West)
+3. **Western Rift Valley:** Contains Lakes Albert, Edward, and George.
+4. **Drainage:** Lake Victoria (largest freshwater lake in Africa), Lake Kyoga, and the **River Nile** (flows north from Jinja to South Sudan).
+
+### Soil Erosion Prevention
+- Terracing (on steep slopes like Kigezi), contour ploughing, mulching, strip cropping, and afforestation.
+
+> 💡 **Exam Tip (${levelTag}):** Whenever asked about Uganda's physical features, distinguish between **block/fault** formation (Rwenzori) and **volcanic** formation (Elgon).`
+    };
+  }
+
+  // ── ECONOMICS & ENTREPRENEURSHIP ──────────────────────────────────────────
+  if (/\b(supply\s+and\s+demand|perfect\s+competition|monopoly|oligopoly|inflation|economics?|elasticity|entrepreneur\w*)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Economics',
+      answer: `## 💰 Economics ${levelNote}
+
+### Demand & Supply
+- **Law of Demand:** Other factors constant (*ceteris paribus*), as price rises, quantity demanded falls.
+- **Law of Supply:** Other factors constant, as price rises, quantity supplied increases.
+- **Equilibrium:** Price where \`Quantity Demanded = Quantity Supplied\`.
+- *Uganda Example:* During dry seasons, tomato/matooke supply drops in Kampala markets, shifting supply left and raising prices.
+
+### Perfect Competition (Market Structure)
+1. **Many buyers and sellers** — each firm is a **price taker**
+2. **Homogeneous (identical) products** (e.g. agricultural produce like maize or beans in rural markets)
+3. **Free entry and exit** in the long run (so firms earn only **normal profits** in the long run)
+4. **Perfect knowledge** of market prices and no transport costs
+
+> 💡 **Exam Tip (${levelTag}):** Draw clearly labelled **Price vs Quantity** diagrams (showing \`D\`, \`S\`, equilibrium \`Pe\`, \`Qe\`) — diagrams carry high marks in UNEB Economics.`
+    };
   }
 
   // ── ICT / COMPUTER SCIENCE ────────────────────────────────────────────────
-  if (q.match(/computer|ict|hardware|software|input|output|cpu|memory|ram|rom|internet|network|program|algorithm|spreadsheet/)) {
-    return `## 💻 ICT & Computer Science ${levelNote}
+  if (/\b(computer\s+studies|computer\s+science|hardware|software|cpu|ram|rom|algorithms?|spreadsheets?|databases?|networks?)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'ICT & Computer Science',
+      answer: `## 💻 ICT & Computer Science ${levelNote}
 
-### What is a Computer?
-A computer is an **electronic device** that accepts data (input), processes it according to a set of instructions (program), and produces meaningful information (output).
+- **Hardware:** Physical parts (Input: keyboard/mouse; Processing: CPU; Storage: RAM/ROM/SSD; Output: monitor/printer).
+- **RAM vs ROM:** **RAM** is volatile working memory (lost when power is off); **ROM** is non-volatile permanent memory storing boot firmware.
+- **Software:** **System software** (OS like Windows/Linux, drivers) vs **Application software** (word processors, spreadsheets, browsers).
+- **Networks:** **LAN** (local building/school) vs **WAN** (across cities/countries, e.g. the Internet).
 
-### Main Parts of a Computer
-| Component | Category | Function |
-|-----------|----------|----------|
-| Keyboard, Mouse | Input | Enter data |
-| Monitor, Printer | Output | Display/print results |
-| CPU (Processor) | Processing | Executes instructions |
-| RAM | Primary Storage | Temporary working memory |
-| ROM | Primary Storage | Stores boot instructions (permanent) |
-| Hard Disk, USB | Secondary Storage | Permanent data storage |
-
-### Software Types
-- **System Software:** OS (Windows, Linux, macOS), Device drivers, Utilities
-- **Application Software:** Word processors, Spreadsheets, Browsers, Games
-
-### Computer Generations
-| Gen | Period | Technology |
-|-----|--------|------------|
-| 1st | 1940s–1950s | Vacuum tubes |
-| 2nd | 1950s–1960s | Transistors |
-| 3rd | 1960s–1970s | Integrated Circuits |
-| 4th | 1970s–present | Microprocessors (VLSI) |
-| 5th | Present–future | AI, Quantum computing |
-
-### Networks & Internet
-- **LAN:** Local Area Network — within a building
-- **WAN:** Wide Area Network — across cities/countries
-- **Internet:** Global network of networks
-- **WWW:** Collection of web pages accessed via HTTP/HTTPS
-
-### Algorithms
-A step-by-step instruction to solve a problem. Can be shown as:
-- **Flowchart** (shapes: Start/Stop=Oval, Process=Rectangle, Decision=Diamond)
-- **Pseudocode** (structured English)
-
-> 💡 **Exam Tip:** Know the difference between RAM (volatile — lost when power off) and ROM (non-volatile — permanent).`;
+> 💡 **Exam Tip (${levelTag}):** Always contrast RAM vs ROM and give concrete examples of input, output, and storage devices.`
+    };
   }
 
-  // ── ECONOMICS / ENTREPRENEURSHIP ──────────────────────────────────────────
-  if (q.match(/econom|supply|demand|market|inflation|gdp|trade|budget|entrepreneur|business|profit|loss/)) {
-    return `## 💰 Economics & Entrepreneurship ${levelNote}
+  // ── CITIZENSHIP & LIFE SKILLS ──────────────────────────────────────────────
+  if (/\b(good\s+citizen|duties\s+of\s+a\s+citizen|citizenship|human\s+rights|life\s+skills)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'Citizenship & Duties in Uganda',
+      answer: `## 🌟 Duties of a Good Citizen in Uganda ${levelNote}
 
-### Basic Economic Concepts
-- **Scarcity:** Resources are limited but human wants are unlimited
-- **Opportunity Cost:** The value of the next best alternative forgone
-- **Factors of Production:** Land, Labour, Capital, Entrepreneurship
+Under the **1995 Constitution of Uganda**, responsible citizens should:
+1. **Obey national laws** and respect the Constitution.
+2. **Pay taxes** honestly to fund roads, schools, and hospitals.
+3. **Protect the environment** (plant trees, avoid littering and wetland destruction).
+4. **Respect the rights and property of others** and live peacefully in the community.
+5. **Participate in community work** (*Bulungi Bwansi* / cleaning) and vote in elections when eligible.
+6. **Protect public property** and report crime or corruption.
 
-### Demand & Supply
-**Law of Demand:** As price rises, quantity demanded falls (inverse relationship).
-**Law of Supply:** As price rises, quantity supplied increases (direct relationship).
-
-**Equilibrium Price:** Where demand = supply (market-clearing price)
-
-### Types of Markets
-| Market | Features | Example |
-|--------|----------|---------|
-| Perfect Competition | Many buyers/sellers, homogeneous goods | Agricultural markets |
-| Monopoly | Single seller controls market | UMEME (electricity), NWC |
-| Oligopoly | Few large firms dominate | Telecom companies (MTN, Airtel) |
-
-### Inflation
-**Definition:** A sustained general rise in the price level.
-
-**Causes:** Demand-pull (excess demand), Cost-push (rising production costs)
-
-**Effects:** Reduced purchasing power, fixed-income earners suffer, exchange rate depreciation
-
-### Uganda Economy
-- **Main exports:** Coffee, tea, fish, gold
-- **Currency:** Uganda Shilling (UGX)
-- **Key sector:** Agriculture employs ~70% of population
-- **Financial regulator:** Bank of Uganda (BOU)
-
-### Entrepreneurship
-**Entrepreneur:** A person who organises and manages a business, taking financial risks.
-
-**Qualities:** Risk-taker, innovative, determined, creative, leadership skills
-
-**Types of Business:** Sole proprietorship, Partnership, Limited company (Ltd), Cooperative
-
-> 💡 **Exam Tip:** Use diagrams (supply-demand curves) wherever possible in Economics exams.`;
+> 💡 **Exam Tip (${levelTag}):** Give practical examples from your home, school, and local community in Uganda.`
+    };
   }
 
-  // ── ENGLISH LANGUAGE ──────────────────────────────────────────────────────
-  if (q.match(/english|grammar|noun|verb|adjective|adverb|tense|essay|comprehension|punctuation|sentence/)) {
-    return `## ✍️ English Language ${levelNote}
+  // ── UNEB MARKING TIPS ──────────────────────────────────────────────────────
+  if (/\b(marking\s+scheme|exam\s+tips?|how\s+to\s+pass\s+uneb)\b/i.test(q)) {
+    return {
+      matched: true,
+      topic: 'UNEB Marking Scheme Tips',
+      answer: `## 💡 UNEB Examination & Marking Scheme Tips ${levelNote}
 
-### Parts of Speech
-| Part | Definition | Example |
-|------|------------|---------|
-| **Noun** | Name of a person, place, thing | Kampala, student, book |
-| **Pronoun** | Replaces a noun | he, she, it, they |
-| **Verb** | Action or state word | run, is, think |
-| **Adjective** | Describes a noun | beautiful, large, three |
-| **Adverb** | Modifies verb/adjective | quickly, very, loudly |
-| **Preposition** | Shows relationship | in, on, at, above |
-| **Conjunction** | Joins clauses | and, but, because, although |
-| **Interjection** | Exclamation | Oh! Alas! |
+1. **Answer the exact command word:** *State/List* = brief points; *Describe* = give details/steps; *Explain* = give reasons/mechanisms (**"because..."**); *Compare/Distinguish* = contrast both items.
+2. **Label diagrams neatly in pencil** with straight label lines that touch the structure.
+3. **Show all calculation working** — UNEB awards **method marks (M)** even if the final arithmetic slips, and deducts marks for missing **units**.
+4. **Use scientific/subject terms** accurately (e.g. *osmoregulation*, *active transport*, *electromagnetic induction*).
 
-### Verb Tenses
-| Tense | Example |
-|-------|---------|
-| Simple Present | She **reads** every day |
-| Present Continuous | She **is reading** now |
-| Simple Past | She **read** yesterday |
-| Past Continuous | She **was reading** when I came |
-| Simple Future | She **will read** tomorrow |
-| Present Perfect | She **has read** the book |
-
-### Essay Writing Structure
-1. **Introduction** — Hook, background, thesis statement
-2. **Body Paragraphs** — Topic sentence + Evidence + Explanation
-3. **Conclusion** — Restate thesis, summarise, call to action
-
-### Comprehension Tips
-- Read passage twice before answering
-- Answers must come from the passage
-- Use your own words unless asked to quote
-- Check word limits for summary questions
-
-> 💡 **Exam Tip:** In UNEB, you lose marks for poor spelling, punctuation, and grammar even if your ideas are correct.`;
+> 💡 **Exam Tip (${levelTag}):** Never leave a question completely blank—write relevant formulae, definitions, or labelled sketches to earn partial credit.`
+    };
   }
 
-  // ── ENTREPRENEURSHIP & LIFE SKILLS ────────────────────────────────────────
-  if (q.match(/life skill|value|peer pressure|decision.mak|communication|conflict|citizen|human right/)) {
-    return `## 🌟 Life Skills & Citizenship ${levelNote}
+  // ── DEFAULT (unmatched) ────────────────────────────────────────────────────
+  return {
+    matched: false,
+    topic: core || raw,
+    answer: `## 📚 AutoAssistant AI — ${levelNote}
 
-### Key Life Skills (Uganda NCDC Framework)
-1. **Decision Making** — Identifying options, evaluating consequences, making wise choices
-2. **Critical Thinking** — Analysing information objectively before drawing conclusions
-3. **Creative Thinking** — Generating new ideas and innovative solutions
-4. **Communication** — Expressing thoughts clearly (verbal, non-verbal, written)
-5. **Interpersonal Relationships** — Building positive connections with others
-6. **Empathy** — Understanding and sharing feelings of others
-7. **Coping with Stress** — Managing pressure in healthy ways
-8. **Coping with Emotions** — Recognising and regulating emotional responses
+I received your question: **"${raw}"**
 
-### Peer Pressure
-- **Positive:** Encouraging study habits, sports participation
-- **Negative:** Drugs, early sex, truancy, theft
-- **How to resist:** Say no confidently, walk away, seek trusted adult help
-
-### Human Rights (Uganda)
-Based on the **1995 Uganda Constitution** and **UN Universal Declaration of Human Rights (1948)**:
-- Right to life, liberty, and security
-- Right to education
-- Right to health
-- Freedom of speech, worship, assembly
-- Right to fair trial
-
-### Good Citizenship
-- Paying taxes
-- Voting in elections
-- Obeying laws and traffic rules
-- Participating in community work (Luwalo)
-- Protecting the environment
-
-> 💡 **Exam Tip:** Use real-life examples from Uganda society to illustrate Life Skills answers.`;
-  }
-
-  // ── DEFAULT: Smart Academic Response ──────────────────────────────────────
-  return `## 📚 AutoAssistant AI — Academic Response ${levelNote}
-
-I received your question: **"${query}"**
-
-While I work to find a precise curriculum-aligned answer for you, here is a structured study approach:
-
-### 🔍 How to Study This Topic
-1. **Locate it in your syllabus** — Check your ${isPrimary ? 'Primary curriculum booklet' : isALevel ? 'A-Level subject syllabus' : 'NCDC lower secondary syllabus'} for the exact topic/unit.
-2. **Key definitions first** — Write out the main term(s) and their definitions in your own words.
-3. **Ask "Why?" and "How?"** — Understanding the concept is more valuable than memorising facts.
-4. **Draw diagrams** — Visual representation greatly aids recall (labelled diagrams score extra marks in UNEB).
-5. **Past paper practice** — Download ${isPrimary ? 'PLE' : isALevel ? 'UACE' : 'UCE'} past papers from the **UNEB website** and practise timed questions.
-
-### 💡 Uganda NCDC Study Tips for ${userLevel}
-- **Continuous Assessment:** In O-Level NLSC, class work and practicals count — don't miss them!
-- **Group Study:** Peer teaching reinforces understanding — teach a concept to a friend.
-- **Exam Language:** UNEB uses command words like *Explain, Describe, Calculate, Distinguish, Evaluate* — know what each requires.
-- **Time Management:** Allocate time per question in exams. Don't spend too long on one question.
-
-### 📌 Try rephrasing your question with more detail, for example:
-- *"What is [topic] in Biology S3?"*
-- *"Explain the causes of [event] in History O-Level"*
-- *"Solve [specific equation] step by step"*
-
-Your question will get an even more detailed answer!`;
+I could not reach an external AI model or online reference for this specific query right now. Try:
+- Adding a specific subject or keyword (e.g. *"Explain osmosis in Biology"*, *"Solve 3x - 4 = 11"*, *"What are the duties of a good citizen in Uganda?"*)
+- Checking that an API key (\`GEMINI_API_KEY\`, \`OPENAI_API_KEY\`, or \`ANTHROPIC_API_KEY\`) is configured on the server for full open-ended AI answers.`
+  };
 }
 
-
-// ==========================================
 // ==========================================
 // 6. AUTOASSISTANT AI — MULTI-AGENT NCDC/UNEB ENGINE
 // ==========================================
@@ -2170,95 +2534,50 @@ function buildNCDCSystemPrompt(levelKey, levelLabel) {
     : 'UCE (Uganda Certificate of Education)';
 
   const curriculumContext = {
-    primary: `
-STUDENT LEVEL: Uganda Primary (P1–P7) preparing for ${examName} set by UNEB.
-NCDC CURRICULUM SUBJECTS:
-- Mathematics: Numbers, operations, fractions, decimals, percentages, algebra, geometry (shapes, area, perimeter, volume), data handling, money, time, measurement
-- English Language: Grammar, reading comprehension, composition writing, punctuation, vocabulary, poetry
-- Science: Plants, animals, human body, food & nutrition, simple machines, soil, water, weather, environment, health
-- Social Studies: Uganda geography, communities, government, citizenship, East Africa, economic activities, history
-- CRE/IRE: Bible/Islamic stories, values, church history in Uganda
-PLE FORMAT: Four subjects; grades by aggregate (Div 1=4–12, Div 2=13–23, Div 3=24–29, Div 4=30–34)
-STYLE: Very simple language, short sentences, Uganda real-life examples, relatable analogies.`,
-    olevel: `
-STUDENT LEVEL: Uganda O-Level (S1–S4) preparing for ${examName} set by UNEB.
-NCDC CURRICULUM — New Lower Secondary Curriculum (NLSC):
-- Mathematics: Sets, algebra, quadratic equations, simultaneous equations, matrices, trigonometry, statistics, probability, geometry, vectors, functions
-- Physics: Motion, Newton's laws, energy, waves, light, sound, electricity (Ohm's law, circuits), magnetism, electromagnetism, thermal physics
-- Chemistry: Atomic structure, periodic table, ionic/covalent bonding, acids/bases/salts, electrochemistry, organic chemistry, reaction rates, industrial chemistry
-- Biology: Cell structure, photosynthesis, respiration, nutrition, transport, reproduction, genetics (Mendel), ecology, disease
-- Geography: Map reading, earth structure, weathering, rivers, climate, Uganda geography, population, agriculture, minerals
-- History: Pre-colonial East Africa, Uganda kingdoms, colonial period, independence, World Wars, African nationalism
-- English: Comprehension, functional writing (letters, reports), grammar, oral skills, literature
-- Economics: Demand/supply, national income, money/banking, trade, development
-- Computer Studies: Hardware, software, networks, word processing, spreadsheets, internet
-UCE FORMAT: Paper 1 (objective) + Paper 2 (structured/essay) + Paper 3 (practicals for sciences)
-Grading: 3=Advanced, 2=Achieving, 1=Basic, U=Unachieved
-UNEB TIPS: Show all working, state definitions clearly, use diagrams for sciences, write in structured points for essays.
-STYLE: Detailed, step-by-step, use Uganda examples, include UNEB marking scheme guidance.`,
-    alevel: `
-STUDENT LEVEL: Uganda A-Level (S5–S6) preparing for ${examName} set by UNEB.
-NCDC CURRICULUM — Upper Secondary:
-- Pure Mathematics: Functions, trigonometry (identities, proofs), differentiation, integration, differential equations, vectors (2D/3D), matrices, complex numbers, series, coordinate geometry, numerical methods
-- Applied Mathematics: Mechanics (statics, dynamics, circular motion, SHM), Statistics (distributions, hypothesis testing, regression)
-- Physics: Dynamics, circular motion, thermal physics, waves & optics, electricity, modern physics (nuclear, photoelectric, relativity), electronics
-- Chemistry: Physical (thermodynamics, equilibrium, kinetics, electrochemistry), Inorganic (transition metals, periodic trends), Organic (mechanisms, synthesis, spectroscopy)
-- Biology: Biochemistry, genetics (linkage, DNA technology), ecology, physiology, evolution, microbiology, immunology
-- Economics: Micro (demand/supply, market structures, elasticity), Macro (GDP, fiscal/monetary policy, inflation, BoP), Development economics, Uganda economic policy
-- Computer Science: Algorithms, data structures, databases, networks, software engineering, digital logic
-- History: European (1815–1939), Africa, Uganda, World History, historiography
-UACE FORMAT: Paper 1 (structured/40%) + Paper 2 (essay/60%) + Paper 3 (practicals for sciences)
-Grading: A=80%+(6pts), B=70–79%(5pts), C=60–69%(4pts), D=50–59%(3pts), E=40–49%(2pts), O=35–39%(1pt), F<35%(0pts)
-STYLE: University-entrance depth, rigorous derivations, complete working, UNEB essay/paper strategies.`
+    primary: `Student level: Uganda Primary (P1–P7) preparing for ${examName}. Keep explanations simple, clear, and relatable with Uganda examples.`,
+    olevel: `Student level: Uganda O-Level (S1–S4, NLSC) preparing for ${examName}. Provide clear step-by-step explanations and relevant Uganda/UNEB context.`,
+    alevel: `Student level: Uganda A-Level (S5–S6) preparing for ${examName}. Provide rigorous, university-entrance depth, complete derivations, and UACE-level precision.`
   };
 
   const ctx = curriculumContext[levelKey] || curriculumContext.olevel;
 
-  return `You are AutoAssistant AI — the official multi-agent academic research assistant for Alinda Digital Learners, a Uganda e-learning platform.
-
+  return `You are AutoAssistant AI, an accurate, helpful academic assistant for Alinda Digital Learners (Uganda NCDC / UNEB e-learning platform).
 ${ctx}
 
-═══════════════════════════════════════════
-MANDATORY RESPONSE STRUCTURE:
-═══════════════════════════════════════════
-Every answer MUST follow this structure:
+CORE RULES (HIGHEST PRIORITY):
+1. Answer the user's EXACT question directly, accurately, and precisely. Never go off-topic or pad with unrelated material.
+2. Match your response length and format to the user's input:
+   - If the user greets you, asks a quick factual question, asks for a short definition, or asks a simple calculation, give a direct, concise, accurate answer without forcing a multi-section essay template.
+   - If the user asks to explain a topic, solve a multi-step problem, or prepare for an exam, structure the response cleanly with Markdown headings (e.g. Overview, Step-by-Step Explanation / Working, Key Definitions, Example, and UNEB ${examName} Tips where relevant).
+   - If the user asks a follow-up question, use the conversation history and answer only what they asked.
+3. For maths and sciences, verify every step of your arithmetic and equations before answering. Write formulas cleanly using readable Unicode symbols (×, ÷, ², ³, √, ±, ≤, ≥, →, ⇒, π, θ) or clean inline code/expressions rather than raw messy LaTeX when possible.
+4. Stay strictly factual and relevant to the user's prompt.`;
+}
 
-1. ## 📚 [Topic Title]
-   Brief 1-2 sentence overview
-
-2. ## 🔍 Detailed Explanation
-   - Full, comprehensive content
-   - For Sciences/Maths: show ALL steps with explanations
-   - For Humanities: include dates, people, causes, effects specific to Uganda/East Africa
-   - Use ## sub-headings for each major concept
-   - Use numbered lists for processes/steps
-   - Use bullet points for facts/characteristics
-   - Use **bold** for ALL key terms and definitions
-
-3. ## 📝 Key Definitions
-   Define every important term in the topic
-
-4. ## 🧮 Worked Example (for Maths/Sciences)
-   Or ## 📊 Case Study / Evidence (for Humanities)
-
-5. ## 📌 Key Points to Remember
-   5–8 concise bullet points of the most important facts
-
-6. ## 💡 UNEB Exam Tips
-   Specific guidance on how UNEB marks this topic
-   Include common mistakes students make
-
-NEVER give vague or brief answers. ALWAYS be comprehensive and detailed.
-ALWAYS relate answers to the Uganda NCDC ${examName} context.`;
+// Sanitize conversation history from client
+function sanitizeHistory(rawHistory) {
+  if (!Array.isArray(rawHistory)) return [];
+  return rawHistory
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string' && m.text.trim().length > 0)
+    .slice(-8)
+    .map(m => ({ role: m.role, text: m.text.trim().slice(0, 3000) }));
 }
 
 // ── Multi-Agent Cascade Request ──────────────────────────────────────────────
-async function queryGemini(model, tool, systemPrompt, question, apiKey) {
+async function queryGemini(model, tool, systemPrompt, question, apiKey, history = []) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+  const contents = [
+    ...history.map(m => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.text }]
+    })),
+    { role: 'user', parts: [{ text: question }] }
+  ];
+
   const body = {
     system_instruction: { parts: [{ text: systemPrompt }] },
-    contents: [{ role: 'user', parts: [{ text: question }] }],
-    generationConfig: { temperature: 0.25, maxOutputTokens: 3500, topP: 0.9 }
+    contents,
+    generationConfig: { temperature: 0.2, maxOutputTokens: 3500, topP: 0.9 }
   };
   if (tool) body.tools = [tool];
 
@@ -2269,8 +2588,8 @@ async function queryGemini(model, tool, systemPrompt, question, apiKey) {
 
   const cand = r.data && r.data.candidates && r.data.candidates[0];
   const parts = cand && cand.content && cand.content.parts;
-  const text = parts ? parts.filter(p => p.text).map(p => p.text).join('\n') : '';
-  if (!text || text.length < 30) throw new Error('Empty Gemini response');
+  const text = parts ? parts.filter(p => p.text).map(p => p.text).join('\n').trim() : '';
+  if (!text) throw new Error('Empty Gemini response');
 
   const gMeta = (cand && cand.groundingMetadata) || {};
   const seen = {};
@@ -2282,31 +2601,43 @@ async function queryGemini(model, tool, systemPrompt, question, apiKey) {
       return { title: c.web.title || dom, url: c.web.uri, domain: dom };
     }).slice(0, 6);
 
-  return { text: text.trim(), sources, queries: gMeta.webSearchQueries || [], webGrounded: tool !== null };
+  return { text, sources, queries: gMeta.webSearchQueries || [], webGrounded: tool !== null && sources.length > 0 };
 }
 
-async function queryOpenAI(model, systemPrompt, question, apiKey) {
+async function queryOpenAI(model, systemPrompt, question, apiKey, history = []) {
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    ...history.map(m => ({ role: m.role, content: m.text })),
+    { role: 'user', content: question }
+  ];
+
   const r = await axios.post('https://api.openai.com/v1/chat/completions', {
     model,
-    messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: question }],
-    temperature: 0.25,
+    messages,
+    temperature: 0.2,
     max_tokens: 3500
   }, {
     headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
     timeout: 40000
   });
 
-  const text = r.data && r.data.choices && r.data.choices[0] && r.data.choices[0].message && r.data.choices[0].message.content;
-  if (!text || text.length < 30) throw new Error('Empty OpenAI response');
-  return { text: text.trim(), sources: [], queries: [], webGrounded: false };
+  const text = (r.data?.choices?.[0]?.message?.content || '').trim();
+  if (!text) throw new Error('Empty OpenAI response');
+  return { text, sources: [], queries: [], webGrounded: false };
 }
 
-async function queryClaude(systemPrompt, question, apiKey) {
+async function queryClaude(model, systemPrompt, question, apiKey, history = []) {
+  const messages = [
+    ...history.map(m => ({ role: m.role, content: m.text })),
+    { role: 'user', content: question }
+  ];
+
   const r = await axios.post('https://api.anthropic.com/v1/messages', {
-    model: 'claude-3-haiku-20240307',
+    model,
     max_tokens: 3500,
+    temperature: 0.2,
     system: systemPrompt,
-    messages: [{ role: 'user', content: question }]
+    messages
   }, {
     headers: {
       'x-api-key': apiKey,
@@ -2316,16 +2647,16 @@ async function queryClaude(systemPrompt, question, apiKey) {
     timeout: 40000
   });
 
-  const text = r.data && r.data.content && r.data.content[0] && r.data.content[0].text;
-  if (!text || text.length < 30) throw new Error('Empty Claude response');
-  return { text: text.trim(), sources: [], queries: [], webGrounded: false };
+  const text = (r.data?.content?.[0]?.text || '').trim();
+  if (!text) throw new Error('Empty Claude response');
+  return { text, sources: [], queries: [], webGrounded: false };
 }
 
 router.post('/ai/research', verifyToken, async (req, res) => {
-  const { query, levelKey, agent } = req.body;
+  const { query, levelKey, agent, history } = req.body;
   const cleanQuery = (query || '').trim();
 
-  if (!cleanQuery || cleanQuery.length < 2) {
+  if (!cleanQuery) {
     return res.status(400).json({ message: 'Please enter a valid question.' });
   }
 
@@ -2341,41 +2672,68 @@ router.post('/ai/research', verifyToken, async (req, res) => {
 
   const levelLabels = { primary: 'Primary (PLE)', olevel: 'O-Level (UCE)', alevel: 'A-Level (UACE)' };
   const lvlLabel = (levelLabels[resolvedKey] || 'O-Level (UCE)') + (userLevel ? ' · ' + userLevel : '');
+  const chatHistory = sanitizeHistory(history);
 
   const sysPrompt = buildNCDCSystemPrompt(resolvedKey, lvlLabel);
-  const question = `Provide a detailed, NCDC-curriculum-aligned academic answer for a Uganda ${lvlLabel} student.\n\nQUESTION: ${cleanQuery}`;
 
-  // 1. Build all possible agent targets
+  // 1. Build all possible agent targets (including non-grounded Gemini fallback in case search tool fails)
   const allAgents = {
     gemini: {
       name: 'Gemini 2.5 Flash',
       icon: 'gemini',
-      fn: () => queryGemini('gemini-2.5-flash', { google_search: {} }, sysPrompt, question, GEMINI_KEY)
+      fn: async () => {
+        try {
+          return await queryGemini('gemini-2.5-flash', { google_search: {} }, sysPrompt, cleanQuery, GEMINI_KEY, chatHistory);
+        } catch (err) {
+          console.warn('[AutoAssistant] Gemini search-grounded failed, retrying plain Gemini 2.5 Flash:', err.message);
+          return await queryGemini('gemini-2.5-flash', null, sysPrompt, cleanQuery, GEMINI_KEY, chatHistory);
+        }
+      }
     },
     geminiBackup: {
-      name: 'Gemini Flash Latest',
+      name: 'Gemini 2.0 Flash',
       icon: 'gemini',
-      fn: () => queryGemini('gemini-flash-latest', { google_search: {} }, sysPrompt, question, GEMINI_KEY)
+      fn: () => queryGemini('gemini-2.0-flash', null, sysPrompt, cleanQuery, GEMINI_KEY, chatHistory)
     },
     openai: {
       name: 'GPT-4o (ChatGPT)',
       icon: 'openai',
-      fn: () => queryOpenAI('gpt-4o', sysPrompt, question, OPENAI_KEY)
+      fn: () => queryOpenAI('gpt-4o', sysPrompt, cleanQuery, OPENAI_KEY, chatHistory)
     },
     openaiBackup: {
-      name: 'GPT-3.5 Turbo',
+      name: 'GPT-4o Mini',
       icon: 'openai',
-      fn: () => queryOpenAI('gpt-3.5-turbo', sysPrompt, question, OPENAI_KEY)
+      fn: () => queryOpenAI('gpt-4o-mini', sysPrompt, cleanQuery, OPENAI_KEY, chatHistory)
     },
     claude: {
-      name: 'Claude 3 Haiku',
+      name: 'Claude 3.5 Haiku',
       icon: 'claude',
-      fn: () => queryClaude(sysPrompt, question, CLAUDE_KEY)
+      fn: async () => {
+        try {
+          return await queryClaude('claude-3-5-haiku-latest', sysPrompt, cleanQuery, CLAUDE_KEY, chatHistory);
+        } catch (_) {
+          return await queryClaude('claude-3-haiku-20240307', sysPrompt, cleanQuery, CLAUDE_KEY, chatHistory);
+        }
+      }
     },
     copilot: {
-      name: 'Copilot (Bing Grounded)',
+      name: 'Copilot (Web Grounded)',
       icon: 'copilot',
-      fn: () => queryGemini('gemini-2.5-flash', { google_search: {} }, sysPrompt, `Search Bing and provide a detailed academic answer:\n\n${cleanQuery}`, GEMINI_KEY)
+      fn: async () => {
+        const webResults = await searchWeb(cleanQuery);
+        const groundedPrompt = webResults.length > 0
+          ? `${cleanQuery}\n\nWeb search context (use only if relevant):\n${webResults.slice(0, 4).map(w => `- ${w.title}: ${w.snippet} (${w.url})`).join('\n')}`
+          : cleanQuery;
+        const result = GEMINI_KEY
+          ? await queryGemini('gemini-2.5-flash', null, sysPrompt, groundedPrompt, GEMINI_KEY, chatHistory)
+          : await queryOpenAI('gpt-4o-mini', sysPrompt, groundedPrompt, OPENAI_KEY, chatHistory);
+        const sources = webResults.slice(0, 5).map(w => {
+          let dom = w.url;
+          try { dom = new URL(w.url).hostname.replace('www.', ''); } catch (_) {}
+          return { title: w.title, url: w.url, domain: dom };
+        }).filter(s => s.url);
+        return { text: result.text, sources, queries: [cleanQuery], webGrounded: sources.length > 0 };
+      }
     }
   };
 
@@ -2384,27 +2742,28 @@ router.post('/ai/research', verifyToken, async (req, res) => {
   const selected = (agent || 'auto').toLowerCase();
 
   if (selected === 'gemini') {
-    if (GEMINI_KEY) { priorityList.push(allAgents.gemini); priorityList.push(allAgents.geminiBackup); }
+    if (GEMINI_KEY) { priorityList.push(allAgents.gemini, allAgents.geminiBackup); }
   } else if (selected === 'openai' || selected === 'chatgpt') {
-    if (OPENAI_KEY) { priorityList.push(allAgents.openai); priorityList.push(allAgents.openaiBackup); }
+    if (OPENAI_KEY) { priorityList.push(allAgents.openai, allAgents.openaiBackup); }
   } else if (selected === 'claude') {
     if (CLAUDE_KEY) { priorityList.push(allAgents.claude); }
   } else if (selected === 'copilot') {
-    if (GEMINI_KEY) { priorityList.push(allAgents.copilot); }
+    if (GEMINI_KEY || OPENAI_KEY) { priorityList.push(allAgents.copilot); }
   }
 
   // Add remaining fallback options in default order
-  const defaultOrder = ['gemini', 'copilot', 'openai', 'claude', 'geminiBackup', 'openaiBackup'];
+  const defaultOrder = ['gemini', 'openai', 'claude', 'geminiBackup', 'openaiBackup', 'copilot'];
   defaultOrder.forEach(key => {
     const act = allAgents[key];
     if (act && !priorityList.some(p => p.name === act.name)) {
-      // Check if keys exist
-      if (key.startsWith('gemini') || key === 'copilot') {
+      if (key.startsWith('gemini')) {
         if (GEMINI_KEY) priorityList.push(act);
       } else if (key.startsWith('openai')) {
         if (OPENAI_KEY) priorityList.push(act);
       } else if (key === 'claude') {
         if (CLAUDE_KEY) priorityList.push(act);
+      } else if (key === 'copilot') {
+        if (GEMINI_KEY || OPENAI_KEY) priorityList.push(act);
       }
     }
   });
@@ -2420,7 +2779,7 @@ router.post('/ai/research', verifyToken, async (req, res) => {
         answer: result.text,
         agent: act.name,
         agentIcon: act.icon,
-        source: act.icon === 'gemini' ? 'gemini' : act.icon === 'openai' ? 'openai' : act.icon === 'claude' ? 'claude' : 'copilot',
+        source: act.icon,
         level: lvlLabel,
         levelKey: resolvedKey,
         webSources: result.sources,
@@ -2433,34 +2792,75 @@ router.post('/ai/research', verifyToken, async (req, res) => {
     }
   }
 
-  // ── FINAL FALLBACK: Local Synthesis Academic Database ───────────────────
-  console.log(`[AutoAssistant] All cloud LLM agents failed or rate-limited. Falling back to Local Academic Engine...`);
+  // ── FALLBACK ENGINE: Exact Math Solver + Word-Boundary Knowledge + Live Search ──
+  console.log('[AutoAssistant] Cloud LLM unavailable or unconfigured. Using Academic Research Fallback...');
   try {
-    const builtInAnswer = builtInAcademicEngine(cleanQuery, userLevel);
-    
-    // Auto-extract references from the local answer text if any exist
+    // 1. Exact Math Solver first
+    const mathResult = solveMathQuery(cleanQuery);
+    if (mathResult) {
+      return res.json({
+        answer: mathResult.answer,
+        agent: 'Math & Academic Engine',
+        agentIcon: 'local',
+        source: 'local',
+        level: lvlLabel,
+        levelKey: resolvedKey,
+        webSources: [],
+        searchQueries: [],
+        webGrounded: false
+      });
+    }
+
+    // 2. Built-in NCDC knowledge check
+    const builtInResult = builtInAcademicEngine(cleanQuery, resolvedKey, userLevel);
+
+    // 3. Conversational greetings return immediately without slow web lookups
+    if (builtInResult.isConversational) {
+      return res.json({
+        answer: builtInResult.answer,
+        agent: 'AutoAssistant Engine',
+        agentIcon: 'local',
+        source: 'local',
+        level: lvlLabel,
+        levelKey: resolvedKey,
+        webSources: [],
+        searchQueries: [],
+        webGrounded: false
+      });
+    }
+
+    // 4. Fetch live Wikipedia + DuckDuckGo references in parallel to ensure precise, relevant answers
+    const [wikiData, webData] = await Promise.all([
+      fetchWikipediaKnowledge(cleanQuery),
+      builtInResult.matched ? Promise.resolve([]) : searchWeb(extractSearchSubject(cleanQuery))
+    ]);
+
+    const finalAnswer = formatSynthesizedAnswer(cleanQuery, builtInResult, wikiData, webData, resolvedKey, userLevel);
+
     const webSources = [];
-    const urlRx = /https?:\/\/(www\.)?[-a-zA-Z0-9@:%._+~#=]{2,256}\.[a-z]{2,6}\b([-a-zA-Z0-9()@:%_+.~#?&/=]*)/g;
-    const seenU = {};
-    (builtInAnswer.match(urlRx) || []).forEach(u => {
-      if (!seenU[u] && webSources.length < 3) {
-        seenU[u] = true;
-        let dom = u;
-        try { dom = new URL(u).hostname.replace('www.',''); } catch(_) {}
-        webSources.push({ title: dom, url: u, domain: dom });
+    if (wikiData && wikiData.url && isRelevantReference(cleanQuery, wikiData.title, wikiData.extract)) {
+      webSources.push({ title: `Wikipedia: ${wikiData.title}`, url: wikiData.url, domain: 'en.wikipedia.org' });
+    }
+    (webData || []).forEach(r => {
+      if (r.url && webSources.length < 4 && isRelevantReference(cleanQuery, r.title, r.snippet)) {
+        let dom = r.url;
+        try { dom = new URL(r.url).hostname.replace('www.', ''); } catch (_) {}
+        if (!webSources.some(s => s.url === r.url)) {
+          webSources.push({ title: r.title || dom, url: r.url, domain: dom });
+        }
       }
     });
 
     return res.json({
-      answer: builtInAnswer,
-      agent: 'Local Academic Engine',
-      agentIcon: 'openai', // fall back to standard icon
-      source: 'openai',
+      answer: finalAnswer,
+      agent: webSources.length > 0 ? 'Academic & Web Engine' : 'Local Academic Engine',
+      agentIcon: 'local',
+      source: 'local',
       level: lvlLabel,
       levelKey: resolvedKey,
       webSources,
-      searchQueries: [],
-      webGrounded: false
+      searchQueries: webSources.length > 0 ? [extractSearchSubject(cleanQuery)] : [],
+      webGrounded: webSources.length > 0
     });
   } catch (fallbackErr) {
     console.error(`[AutoAssistant] Local fallback failed: ${fallbackErr.message}`);

@@ -95,46 +95,167 @@ function detectLevel(level) {
 }
 
 /* ──────────────────────────────────────────────
-   MARKDOWN RENDERER
+   MARKDOWN & MATH RENDERER
 ────────────────────────────────────────────── */
+function escapeHtml(str) {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function formatMathToReadable(expr) {
+  let s = expr.trim();
+  // Convert common LaTeX commands to clean readable math
+  s = s.replace(/\\text\{([^}]*)\}/g, "$1");
+  s = s.replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, "($1)/($2)");
+  s = s.replace(/\\sqrt\{([^}]+)\}/g, "√($1)");
+  s = s.replace(/\\xrightarrow\{([^}]*)\}/g, " —[$1]→ ");
+  s = s.replace(/\\implies/g, "⇒")
+       .replace(/\\Rightarrow/g, "⇒")
+       .replace(/\\rightarrow|\\to\b/g, "→")
+       .replace(/\\leftarrow/g, "←")
+       .replace(/\\times/g, "×")
+       .replace(/\\div/g, "÷")
+       .replace(/\\pm/g, "±")
+       .replace(/\\leq/g, "≤")
+       .replace(/\\geq/g, "≥")
+       .replace(/\\neq/g, "≠")
+       .replace(/\\approx/g, "≈")
+       .replace(/\\cdot/g, "·")
+       .replace(/\\quad/g, "  ")
+       .replace(/\\Delta/g, "Δ")
+       .replace(/\\theta/g, "θ")
+       .replace(/\\pi/g, "π")
+       .replace(/\\sigma/g, "σ")
+       .replace(/\\lambda/g, "λ")
+       .replace(/\\sum/g, "Σ")
+       .replace(/\\bar\{x\}/g, "x̄")
+       .replace(/\\cup/g, "∪")
+       .replace(/\\cap/g, "∩")
+       .replace(/\\sin/g, "sin")
+       .replace(/\\cos/g, "cos")
+       .replace(/\\tan/g, "tan")
+       .replace(/\\dots/g, "...");
+  const supMap = { "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", "+": "⁺", "-": "⁻", "n": "ⁿ" };
+  const subMap = { "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉", "+": "₊", "-": "₋" };
+  s = s.replace(/\^\{?([0-9+\-n])\}?/g, (_, ch) => supMap[ch] || "^" + ch);
+  s = s.replace(/_\{?([0-9+\-])\}?/g, (_, ch) => subMap[ch] || "_" + ch);
+  return s.replace(/[{}]/g, "");
+}
+
 function renderMarkdown(text) {
   if (!text) return "";
   const lines = text.split("\n");
   let html = "";
-  let inUL = false, inOL = false;
+  let inUL = false, inOL = false, inSectionBody = false, inCode = false, codeBuf = [];
+  let tableRows = [];
 
   const closeList = () => {
     if (inUL) { html += "</ul>"; inUL = false; }
     if (inOL) { html += "</ol>"; inOL = false; }
   };
 
-  const inline = t => t
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" class="rmd-a">$1 ↗</a>')
-    .replace(/\*\*\*(.+?)\*\*\*/g, "<strong><em>$1</em></strong>")
-    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/`([^`]+)`/g, '<code class="rmd-code">$1</code>');
+  const closeSection = () => {
+    if (inSectionBody) { html += "</div>"; inSectionBody = false; }
+  };
+
+  const flushTable = () => {
+    if (!tableRows.length) return;
+    const isSep = r => /^\|?[\s:-]+\|[\s|:-]*$/.test(r);
+    const parseCells = r => r.replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+    let out = '<div class="rmd-table-wrap"><table class="rmd-table">';
+    let bodyStart = 0;
+    if (tableRows.length >= 2 && isSep(tableRows[1])) {
+      const headers = parseCells(tableRows[0]);
+      out += "<thead><tr>" + headers.map(h => `<th>${inline(h)}</th>`).join("") + "</tr></thead>";
+      bodyStart = 2;
+    }
+    out += "<tbody>";
+    for (let i = bodyStart; i < tableRows.length; i++) {
+      if (isSep(tableRows[i])) continue;
+      const cells = parseCells(tableRows[i]);
+      out += "<tr>" + cells.map(c => `<td>${inline(c)}</td>`).join("") + "</tr>";
+    }
+    out += "</tbody></table></div>";
+    html += out;
+    tableRows = [];
+  };
+
+  const inline = raw => {
+    // Handle block/inline LaTeX math before HTML escaping
+    let t = raw.replace(/\$\$(.+?)\$\$/g, (_, m) => `<code class="rmd-math">${escapeHtml(formatMathToReadable(m))}</code>`);
+    t = t.replace(/\$([^$\n]+?)\$/g, (_, m) => `<code class="rmd-math">${escapeHtml(formatMathToReadable(m))}</code>`);
+
+    // Escape any non-tag segments while preserving our generated <code class="rmd-math"> tags
+    const parts = t.split(/(<code class="rmd-math">.*?<\/code>)/g);
+    t = parts.map(part => {
+      if (part.startsWith('<code class="rmd-math">')) return part;
+      return escapeHtml(part)
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" class="rmd-a">$1 ↗</a>')
+        .replace(/`([^`]+)`/g, '<code class="rmd-code">$1</code>')
+        .replace(/\*\*\*(.+?)\*\*\*/g, "<strong><em>$1</em></strong>")
+        .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+        .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    }).join("");
+    return t;
+  };
 
   lines.forEach(raw => {
     const line = raw.trimEnd();
+
+    // Fenced code blocks
+    if (/^```/.test(line.trim())) {
+      closeList();
+      flushTable();
+      if (!inCode) {
+        inCode = true;
+        codeBuf = [];
+      } else {
+        html += `<pre class="rmd-pre"><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`;
+        inCode = false;
+        codeBuf = [];
+      }
+      return;
+    }
+    if (inCode) {
+      codeBuf.push(line);
+      return;
+    }
+
+    // Table rows
+    if (/^\|.+\|$/.test(line.trim())) {
+      closeList();
+      tableRows.push(line.trim());
+      return;
+    } else if (tableRows.length) {
+      flushTable();
+    }
+
     if (!line.trim()) { closeList(); return; }
     if (/^---+$/.test(line.trim())) { closeList(); html += '<hr class="rmd-hr"/>'; return; }
 
+    // Blockquotes
+    if (/^>\s?(.*)/.test(line)) {
+      closeList();
+      const qTxt = line.replace(/^>\s?/, "");
+      html += `<blockquote class="rmd-quote">${inline(qTxt)}</blockquote>`;
+      return;
+    }
+
     if (/^## (.+)/.test(line)) {
       closeList();
+      closeSection();
       const title = line.replace(/^## /, "");
-      // Style special sections differently
       if (/key points|remember/i.test(title)) {
-        html += `<div class="rmd-section rmd-section-key"><h3 class="rmd-h3-key">${inline(title)}</h3>`;
-        html += `</div>`;
-        html += `<div class="rmd-section-body-key">`;
+        html += `<div class="rmd-section rmd-section-key"><h3 class="rmd-h3-key">${inline(title)}</h3></div><div class="rmd-section-body-key">`;
+        inSectionBody = true;
       } else if (/exam tip|uneb|ple|uce|uace/i.test(title)) {
-        html += `<div class="rmd-section rmd-section-exam"><h3 class="rmd-h3-exam">${inline(title)}</h3>`;
-        html += `</div>`;
-        html += `<div class="rmd-section-body-exam">`;
+        html += `<div class="rmd-section rmd-section-exam"><h3 class="rmd-h3-exam">${inline(title)}</h3></div><div class="rmd-section-body-exam">`;
+        inSectionBody = true;
       } else if (/worked example|case study|example/i.test(title)) {
-        html += `<div class="rmd-section rmd-section-eg"><h3 class="rmd-h3-eg">${inline(title)}</h3>`;
-        html += `</div>`;
-        html += `<div class="rmd-section-body-eg">`;
+        html += `<div class="rmd-section rmd-section-eg"><h3 class="rmd-h3-eg">${inline(title)}</h3></div><div class="rmd-section-body-eg">`;
+        inSectionBody = true;
       } else {
         html += `<div class="rmd-section-end"></div><h2 class="rmd-h2">${inline(title)}</h2>`;
       }
@@ -170,7 +291,13 @@ function renderMarkdown(text) {
     closeList();
     if (line.trim()) html += `<p class="rmd-p">${inline(line)}</p>`;
   });
+
+  if (inCode) {
+    html += `<pre class="rmd-pre"><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`;
+  }
+  flushTable();
   closeList();
+  closeSection();
   return html;
 }
 
@@ -181,7 +308,8 @@ const AGENT_STYLES = {
   gemini:  { label: "Gemini AI", bg: "rgba(66,133,244,.15)", border: "rgba(66,133,244,.35)", color: "#7ab4ff", dot: "#4285f4" },
   openai:  { label: "ChatGPT",   bg: "rgba(16,185,129,.12)", border: "rgba(16,185,129,.35)", color: "#34d399", dot: "#10b981" },
   claude:  { label: "Claude",    bg: "rgba(245,158,11,.12)", border: "rgba(245,158,11,.35)", color: "#fbbf24", dot: "#f59e0b" },
-  copilot: { label: "Copilot",   bg: "rgba(139,92,246,.12)", border: "rgba(139,92,246,.35)", color: "#c084fc", dot: "#8b5cf6" }
+  copilot: { label: "Copilot",   bg: "rgba(139,92,246,.12)", border: "rgba(139,92,246,.35)", color: "#c084fc", dot: "#8b5cf6" },
+  local:   { label: "NCDC Engine", bg: "rgba(14,165,233,.12)", border: "rgba(14,165,233,.35)", color: "#0284c7", dot: "#0ea5e9" }
 };
 
 function AgentBadge({ agentIcon, agentName }) {
@@ -276,6 +404,11 @@ export default function AIAssistant() {
     const text = (override !== undefined ? override : input).trim();
     if (!text || loading) return;
 
+    const history = messages
+      .filter(m => !m.isWelcome && !m.isError && m.text)
+      .slice(-8)
+      .map(m => ({ role: m.role, text: m.text }));
+
     setMessages(p => [...p, { role: "user", text }]);
     setInput("");
     setLoading(true);
@@ -287,7 +420,7 @@ export default function AIAssistant() {
           "Content-Type": "application/json",
           ...(token ? { Authorization: "Bearer " + token } : {})
         },
-        body: JSON.stringify({ query: text, levelKey: lk, agent: selectedAgent })
+        body: JSON.stringify({ query: text, levelKey: lk, agent: selectedAgent, history })
       });
 
       if (!res.ok) {
@@ -316,13 +449,13 @@ export default function AIAssistant() {
       setLoading(false);
       setTimeout(() => inputRef.current?.focus(), 80);
     }
-  }, [input, loading, token, lk, selectedAgent]);
+  }, [input, loading, token, lk, selectedAgent, messages]);
 
   const onKey = e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(); } };
 
   const newChat = () => {
     setActiveSub(null); setActiveTopic(null);
-    setMessages([{ role: "assistant",
+    setMessages([{ role: "assistant", isWelcome: true,
       text: `## 🔄 New Research Session\n\nReady! Ask me anything from the **Uganda ${cfg.label} curriculum**. 📚`
     }]);
   };

@@ -1662,6 +1662,73 @@ textarea {
   margin: 0 0 12px 3px;
 }
 
+.aa-content .rmd-table-wrap {
+  overflow-x: auto;
+  margin: 10px 0 14px;
+}
+
+.aa-content .rmd-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94rem;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.aa-content .rmd-table th {
+  background: #f1f5f9;
+  color: #0f172a;
+  font-weight: 700;
+  text-align: left;
+  padding: 8px 12px;
+  border-bottom: 2px solid #cbd5e1;
+}
+
+.aa-content .rmd-table td {
+  padding: 8px 12px;
+  border-bottom: 1px solid #e2e8f0;
+  color: #1e293b;
+  vertical-align: top;
+}
+
+.aa-content .rmd-table tr:last-child td {
+  border-bottom: none;
+}
+
+.aa-content .rmd-quote {
+  margin: 10px 0;
+  padding: 10px 14px;
+  background: #fffbeb;
+  border-left: 4px solid #f59e0b;
+  border-radius: 0 8px 8px 0;
+  color: #78350f;
+  font-size: 0.96rem;
+}
+
+.aa-content .rmd-pre {
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  overflow-x: auto;
+  font-family: 'Consolas', 'Courier New', monospace;
+  font-size: 0.88rem;
+  margin: 10px 0;
+}
+
+.aa-content .rmd-math {
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-family: 'Cambria Math', 'Segoe UI', sans-serif;
+  font-size: 0.96rem;
+  color: #312e81;
+  font-weight: 600;
+}
+
 /* ── TYPING ── */
 .aa-typing {
   display: inline-flex;
