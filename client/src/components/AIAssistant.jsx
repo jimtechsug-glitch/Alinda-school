@@ -442,7 +442,7 @@ export default function AIAssistant() {
     } catch (err) {
       setMessages(p => [...p, {
         role: "assistant",
-        text: `## ⚠️ Error\n\nCould not reach the AutoAssistant server.\n\n**Details:** ${err.message}`,
+        text: `## ⚠️ AutoAssistant AI Unavailable\n\n${err.message}`,
         isError: true
       }]);
     } finally {
