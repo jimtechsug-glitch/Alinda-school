@@ -442,7 +442,7 @@ export default function AIAssistant() {
     } catch (err) {
       setMessages(p => [...p, {
         role: "assistant",
-        text: `## ⚠️ AutoAssistant AI Unavailable\n\n${err.message}`,
+        text: "Auto Assistant unavailable now, Please again later!",
         isError: true
       }]);
     } finally {
@@ -505,7 +505,7 @@ export default function AIAssistant() {
             <button 
               className={`aa-agent-chip aa-chip-gemini ${selectedAgent === "gemini" ? "aa-chip-active" : ""}`}
               onClick={() => setSelectedAgent("gemini")}
-              title="Use Google Search grounded Gemini 2.5"
+              title="Use Google Search grounded Gemini 3.5 Flash Lite"
             >
               ✨ Gemini
             </button>

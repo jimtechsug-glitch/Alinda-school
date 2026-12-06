@@ -1485,6 +1485,85 @@ async function queryClaude(model, systemPrompt, question, apiKey, history = []) 
   return { text, sources: [], queries: [], webGrounded: false };
 }
 
+const GEMINI_DEFAULT_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-flash-latest',
+  'gemini-3.5-flash'
+];
+let cachedGeminiModels = null;
+let cachedGeminiModelsAt = 0;
+
+async function discoverGeminiFlashModels(apiKey) {
+  if (cachedGeminiModels && Date.now() - cachedGeminiModelsAt < 30 * 60 * 1000) {
+    return cachedGeminiModels;
+  }
+  try {
+    const r = await axios.get(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`, { timeout: 8000 });
+    const models = (r.data?.models || [])
+      .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map(m => (m.name || '').replace(/^models\//, ''))
+      .filter(name => /^gemini/i.test(name) && !/embedding|imagen|veo|tts|audio|live|aqa/i.test(name));
+    // Prefer flash / lite models newest-first
+    models.sort((a, b) => {
+      const score = n => (/flash/i.test(n) ? 10 : 0) + (/3\.5|3\.0|3-/i.test(n) ? 5 : /2\.5/i.test(n) ? 3 : 0);
+      return score(b) - score(a);
+    });
+    cachedGeminiModels = models;
+    cachedGeminiModelsAt = Date.now();
+    return models;
+  } catch (_) {
+    return [];
+  }
+}
+
+async function queryGeminiWithFallback(systemPrompt, question, apiKey, history = [], useSearch = true) {
+  const tried = new Set();
+  let lastErr = null;
+
+  const isKeyOrQuotaFatal = (err) => {
+    const status = err.response?.status;
+    const msg = (err.response?.data?.error?.message || err.message || '').toLowerCase();
+    return status === 401 || status === 403 || msg.includes('api key not valid') || msg.includes('api_key_invalid');
+  };
+
+  const tryModels = async (modelsList) => {
+    for (const model of modelsList) {
+      if (tried.has(model)) continue;
+      tried.add(model);
+      if (useSearch) {
+        try {
+          return await queryGemini(model, { google_search: {} }, systemPrompt, question, apiKey, history);
+        } catch (err) {
+          lastErr = err;
+          console.warn(`[AutoAssistant] ${model} (search) failed:`, err.response?.data?.error?.message || err.message);
+          if (isKeyOrQuotaFatal(err)) return null;
+        }
+      }
+      try {
+        return await queryGemini(model, null, systemPrompt, question, apiKey, history);
+      } catch (err) {
+        lastErr = err;
+        console.warn(`[AutoAssistant] ${model} failed:`, err.response?.data?.error?.message || err.message);
+        if (isKeyOrQuotaFatal(err)) return null;
+      }
+    }
+    return null;
+  };
+
+  const primaryRes = await tryModels(GEMINI_DEFAULT_MODELS);
+  if (primaryRes) return primaryRes;
+  if (lastErr && isKeyOrQuotaFatal(lastErr)) throw lastErr;
+
+  // Auto-discover available Gemini models for this API key if hardcoded defaults are deprecated
+  const discovered = await discoverGeminiFlashModels(apiKey);
+  if (discovered.length > 0) {
+    const discoveredRes = await tryModels(discovered);
+    if (discoveredRes) return discoveredRes;
+  }
+
+  throw lastErr || new Error('All Gemini models failed');
+}
+
 router.post('/ai/research', verifyToken, async (req, res) => {
   const { query, levelKey, agent, history } = req.body;
   const cleanQuery = (query || '').trim();
@@ -1511,27 +1590,9 @@ router.post('/ai/research', verifyToken, async (req, res) => {
 
   const allAgents = {
     gemini: {
-      name: 'Gemini 2.5 Flash',
+      name: 'Gemini AI',
       icon: 'gemini',
-      fn: async () => {
-        try {
-          return await queryGemini('gemini-2.5-flash', { google_search: {} }, sysPrompt, cleanQuery, GEMINI_KEY, chatHistory);
-        } catch (err) {
-          console.warn('[AutoAssistant] Gemini search-grounded failed, retrying plain Gemini 2.5 Flash:', err.message);
-          return await queryGemini('gemini-2.5-flash', null, sysPrompt, cleanQuery, GEMINI_KEY, chatHistory);
-        }
-      }
-    },
-    geminiBackup: {
-      name: 'Gemini 2.0 Flash',
-      icon: 'gemini',
-      fn: async () => {
-        try {
-          return await queryGemini('gemini-2.0-flash', null, sysPrompt, cleanQuery, GEMINI_KEY, chatHistory);
-        } catch (_) {
-          return await queryGemini('gemini-flash-latest', null, sysPrompt, cleanQuery, GEMINI_KEY, chatHistory);
-        }
-      }
+      fn: () => queryGeminiWithFallback(sysPrompt, cleanQuery, GEMINI_KEY, chatHistory, true)
     },
     openai: {
       name: 'GPT-4o (ChatGPT)',
@@ -1549,11 +1610,9 @@ router.post('/ai/research', verifyToken, async (req, res) => {
       fn: async () => {
         if (GEMINI_KEY) {
           try {
-            return await queryGemini('gemini-2.5-flash', { google_search: {} }, sysPrompt, cleanQuery, GEMINI_KEY, chatHistory);
-          } catch (_) {
-            if (!OPENAI_KEY) {
-              return await queryGemini('gemini-2.5-flash', null, sysPrompt, cleanQuery, GEMINI_KEY, chatHistory);
-            }
+            return await queryGeminiWithFallback(sysPrompt, cleanQuery, GEMINI_KEY, chatHistory, true);
+          } catch (err) {
+            if (!OPENAI_KEY) throw err;
           }
         }
         return await queryOpenAI('gpt-4o-mini', sysPrompt, cleanQuery, OPENAI_KEY, chatHistory);
@@ -1576,20 +1635,20 @@ router.post('/ai/research', verifyToken, async (req, res) => {
   const selected = (agent || 'auto').toLowerCase();
 
   if (selected === 'gemini') {
-    if (GEMINI_KEY) { priorityList.push(allAgents.gemini, allAgents.geminiBackup); }
+    if (GEMINI_KEY) priorityList.push(allAgents.gemini);
   } else if (selected === 'openai' || selected === 'chatgpt') {
-    if (OPENAI_KEY) { priorityList.push(allAgents.openai, allAgents.openaiBackup); }
+    if (OPENAI_KEY) priorityList.push(allAgents.openai, allAgents.openaiBackup);
   } else if (selected === 'copilot') {
-    if (GEMINI_KEY || OPENAI_KEY) { priorityList.push(allAgents.copilot); }
+    if (GEMINI_KEY || OPENAI_KEY) priorityList.push(allAgents.copilot);
   } else if (selected === 'claude') {
-    if (CLAUDE_KEY) { priorityList.push(allAgents.claude); }
+    if (CLAUDE_KEY) priorityList.push(allAgents.claude);
   }
 
-  const defaultOrder = ['gemini', 'openai', 'copilot', 'claude', 'geminiBackup', 'openaiBackup'];
+  const defaultOrder = ['gemini', 'openai', 'copilot', 'claude', 'openaiBackup'];
   defaultOrder.forEach(key => {
     const act = allAgents[key];
     if (act && !priorityList.some(p => p.name === act.name)) {
-      if (key.startsWith('gemini')) {
+      if (key === 'gemini') {
         if (GEMINI_KEY) priorityList.push(act);
       } else if (key.startsWith('openai')) {
         if (OPENAI_KEY) priorityList.push(act);
@@ -1602,12 +1661,12 @@ router.post('/ai/research', verifyToken, async (req, res) => {
   });
 
   if (priorityList.length === 0) {
+    console.error('[AutoAssistant] No AI API key is configured in environment variables.');
     return res.status(503).json({
-      message: 'No AI API key is configured. Set a valid GEMINI_API_KEY (starts with AIza...) or OPENAI_API_KEY (starts with sk-...) in Render Environment Variables (or server/.env).'
+      message: 'Auto Assistant unavailable now, Please again later!'
     });
   }
 
-  const providerErrors = [];
   for (const act of priorityList) {
     try {
       console.log(`[AutoAssistant] Trying ${act.name} (Selected: ${selected}) for: "${cleanQuery.slice(0, 60)}"`);
@@ -1628,12 +1687,11 @@ router.post('/ai/research', verifyToken, async (req, res) => {
     } catch (err) {
       const apiMsg = err.response?.data?.error?.message || err.response?.data?.message || err.message;
       console.error(`[AutoAssistant] ${act.name} failed:`, apiMsg);
-      providerErrors.push(`${act.name}: ${apiMsg}`);
     }
   }
 
   return res.status(503).json({
-    message: `Gemini, OpenAI, and Copilot could not generate a response. Check your API keys/quotas in server environment variables. (${providerErrors[0] || 'Unknown provider error'})`
+    message: 'Auto Assistant unavailable now, Please again later!'
   });
 });
 // ==========================================

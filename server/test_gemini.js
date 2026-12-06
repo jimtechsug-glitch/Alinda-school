@@ -1,6 +1,7 @@
 const axios = require('axios');
-require('dotenv').config();
-const MODEL = 'gemini-2.0-flash';
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '.env') });
+const MODEL = 'gemini-3.5-flash-lite';
 
 const geminiKey = process.env.GEMINI_API_KEY;
 console.log('Gemini Key present:', !!geminiKey);
