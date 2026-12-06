@@ -469,7 +469,7 @@ export default function GuestPortal() {
                   </div>
                   <div>
                     <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>Phone / WhatsApp</div>
-                    <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>+256 757 906 118</div>
+                    <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>+256 751 870051</div>
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
@@ -478,7 +478,7 @@ export default function GuestPortal() {
                   </div>
                   <div>
                     <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>Email</div>
-                    <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>info@alindadigital.ug</div>
+                    <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>jimtechsug@gmail.com | info@alindashools.ug</div>
                   </div>
                 </div>
               </div>

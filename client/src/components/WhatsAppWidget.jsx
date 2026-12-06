@@ -10,7 +10,8 @@ const QUICK_REPLIES = [
   { label: '📚 Subjects', query: 'subjects' },
 ];
 
-const ADMIN_WHATSAPP = '256757906118';
+const ADMIN_WHATSAPP = '256751870051';
+const OFFICIAL_CONTACT = '+256 751 870051';
 
 export default function WhatsAppWidget() {
   const [open, setOpen] = useState(false);
@@ -38,8 +39,11 @@ export default function WhatsAppWidget() {
       const data = await res.json();
       setMessages(prev => [...prev, { text: data.reply || 'Sorry, I could not process that.', incoming: true }]);
     } catch {
+      const isContactPrompt = /contact|phone|call|whatsapp|number/i.test(text);
       setMessages(prev => [...prev, {
-        text: "Connection issue. Please contact us directly on WhatsApp by clicking the button below.",
+        text: isContactPrompt
+          ? `Our official contact number is ${OFFICIAL_CONTACT} (Phone / WhatsApp).`
+          : `Connection issue. Please contact us directly at ${OFFICIAL_CONTACT} or on WhatsApp by clicking the button below.`,
         incoming: true
       }]);
     } finally {

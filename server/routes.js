@@ -1309,8 +1309,14 @@ router.get('/chatbot', async (req, res) => {
       return res.json({ reply: "Our digital learning terms are:\nPrimary (P1-P7): UGX 150,000\nO-Level (S1-S4): UGX 200,000\nA-Level (S5-S6): UGX 250,000.\nThis covers interactive notes, AutoAssistant AI research, and live lesson conferencing." });
     } else if (normalized.includes('admission') || normalized.includes('register') || normalized.includes('join')) {
       return res.json({ reply: "Register on our Auth portal. Once registered, the Admin approves your account, and you will select your class (Primary, O-Level, or A-Level) to begin attending live lessons." });
-    } else if (normalized.includes('contact') || normalized.includes('phone') || normalized.includes('call')) {
-      return res.json({ reply: "You can contact our main registrar at +256 700 000 000 or email info@alindadigital.ug." });
+    } else if (
+      normalized.includes('contact') ||
+      normalized.includes('phone') ||
+      normalized.includes('call') ||
+      normalized.includes('whatsapp') ||
+      normalized.includes('number')
+    ) {
+      return res.json({ reply: "You can reach our official contact / WhatsApp line at +256 751 870051 or email info@alindadigital.ug." });
     } else if (normalized.includes('subject') || normalized.includes('class')) {
       return res.json({ reply: "We support P1-P7 Primary curriculum, S1-S4 O-Level (following the new Ugandan Competency-Based NLSC), and S5-S6 A-Level principal/subsidiary combinations." });
     }

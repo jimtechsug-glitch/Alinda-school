@@ -597,11 +597,13 @@ textarea {
 /* Floating WhatsApp Bubble */
 .whatsapp-floating-bubble {
   position: fixed;
-  bottom: 32px;
-  right: 32px;
+  bottom: 12px;
+  right: 12px;
+  left: auto;
+  top: auto;
   background-color: #25D366;
-  width: 60px;
-  height: 60px;
+  width: 58px;
+  height: 58px;
   border-radius: 50%;
   display: flex;
   align-items: center;
@@ -609,7 +611,7 @@ textarea {
   color: white;
   box-shadow: 0 8px 24px rgba(37, 211, 102, 0.4);
   cursor: pointer;
-  z-index: 200;
+  z-index: 9999;
   transition: transform 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
 }
 
@@ -619,10 +621,13 @@ textarea {
 
 .whatsapp-chat-drawer {
   position: fixed;
-  bottom: 104px;
-  right: 32px;
+  bottom: 80px;
+  right: 12px;
+  left: auto;
   width: 360px;
+  max-width: calc(100vw - 24px);
   height: 480px;
+  max-height: calc(100vh - 96px);
   background-color: #ffffff;
   color: #000000;
   border: 1px solid var(--border);
@@ -630,7 +635,7 @@ textarea {
   box-shadow: var(--shadow-md);
   display: flex;
   flex-direction: column;
-  z-index: 199;
+  z-index: 9998;
   overflow: hidden;
   animation: slideUp 0.3s ease-out;
 }
